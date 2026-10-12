@@ -15,7 +15,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <None Include="..\..\fixtures\*.json" LinkBase="fixtures" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\demo-data\*.json.gz" LinkBase="demo-data" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

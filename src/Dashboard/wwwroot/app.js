@@ -1,243 +1,558 @@
-// Single-page dashboard. Loads the latest snapshot and the change log once,
-// then renders each screen from the URL hash (#/servers/MGMT-01, #/camera/<id>, ...).
+// Milestone Oversikt: plain JS, no build step. Hash routes:
+//   #/                     dashboard (miljøoversikt)
+//   #/servers?tab&status&q&mgmt
+//   #/server/{id}          management or recording server
+//   #/cameras?status&mgmt&rec&q&page
+//   #/camera/{id}
+//   #/changes?type&kind&mgmt&q&page
+//   #/alerts?severity
 
-const state = { inventory: null, changes: [] };
-const $view = document.getElementById("view");
-
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const view = document.getElementById('view');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = encodeURIComponent;
-const when = d => new Date(d).toLocaleString();
-const dot = online => `<span class="dot ${online ? "" : "off"}"></span>`;
-
-const TYPE = { Added: "added", Removed: "removed", WentOffline: "went offline", BackOnline: "back online", PossibleReplacement: "possibly replaced (guess)" };
-const KIND = { Camera: "Camera", RecordingServer: "Recording server" };
-
-const byId = (list, id) => list.find(x => x.id === id);
-const camsOn = recId => state.inventory.cameras.filter(c => c.recordingServerId === recId);
-const recsOn = mgmtId => state.inventory.recordingServers.filter(r => r.managementServerId === mgmtId);
-
-function bar(on, total) {
-  const off = total - on, pct = total ? (on / total) * 100 : 0;
-  return `<div class="bar"><i class="on" style="width:${pct}%"></i><i class="off" style="width:${100 - pct}%"></i></div>
-    <div class="legend"><b class="g">Online ${on}</b> · <b class="r">Offline ${off}</b> · ${total} total</div>`;
+const num = n => n == null ? '—' : Number(n).toLocaleString('nb-NO');
+const pct = n => n == null ? '—' : `${Math.round(n)}%`;
+const dt = t => t ? new Date(t).toLocaleString('nb-NO', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+const day = t => new Date(t).toLocaleDateString('nb-NO', { weekday: 'long', day: 'numeric', month: 'long' });
+function uptime(sec) {
+  if (sec == null) return '—';
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  return d ? `${d}d ${h}t ${m}m` : `${h}t ${m}m`;
 }
 
-const recName = id => byId(state.inventory.recordingServers, id)?.name ?? id;
-const replacedName = id => state.changes.find(x => x.id === id && x.type === "Removed")?.name ?? id;
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(await r.text() || r.statusText);
+  return r.status === 204 ? true : r.json();
+}
+const send = (method, url, body) => api(url, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
 
-function changeLink(e) {
-  return e.kind === "Camera" ? `#/camera/${enc(e.id)}` : `#/recording/${enc(e.id)}`;
+function toast(msg) {
+  const el = Object.assign(document.createElement('div'), { className: 'toast', textContent: msg });
+  document.body.append(el);
+  setTimeout(() => el.remove(), 2600);
 }
 
-function changeList(events, limit) {
-  if (!events.length) return `<p class="empty">No changes.</p>`;
-  const shown = limit ? events.slice(0, limit) : events;
-  return `<ul class="log">${shown.map(e => `
-    <li class="${e.type}"><a href="${changeLink(e)}">
-      <div><strong>${KIND[e.kind]} ${TYPE[e.type]}</strong>: ${esc(e.name)}
-        ${e.replacedId ? `<div class="note">Possibly replaces ${esc(replacedName(e.replacedId))}</div>` : ""}</div>
-      <div class="note">${when(e.detectedAt)} · ${esc(e.managementServerId)}${e.recordingServerId ? " · " + esc(recName(e.recordingServerId)) : ""}</div>
-    </a></li>`).join("")}</ul>`;
+// ---------- routing
+function parse() {
+  const [path, query] = location.hash.slice(2).split('?');
+  const [page = '', id] = path.split('/');
+  return { page, id: id && decodeURIComponent(id), params: new URLSearchParams(query || '') };
+}
+function link(page, params = {}) {
+  const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ''));
+  return `#/${page}${q.toString() ? '?' + q : ''}`;
+}
+/** Changes one or more filters in the current URL. Resets paging unless the page itself changes. */
+function setParams(changes) {
+  const { page, id, params } = parse();
+  if (!('page' in changes)) params.delete('page');
+  for (const [k, v] of Object.entries(changes)) v == null || v === '' ? params.delete(k) : params.set(k, v);
+  const q = params.toString();
+  location.hash = `#/${page}${id ? '/' + enc(id) : ''}${q ? '?' + q : ''}`;
 }
 
-function cameraTable(cams, limit = 200) {
-  if (!cams.length) return `<p class="empty">No cameras match.</p>`;
-  const rows = cams.slice(0, limit).map(c => {
-    const rec = byId(state.inventory.recordingServers, c.recordingServerId);
-    return `<tr class="link" onclick="location.hash='#/camera/${enc(c.id)}'">
-      <td>${dot(c.online)}${esc(c.name)}</td><td>${esc(c.model)}</td><td>${esc(c.ipAddress)}</td>
-      <td>${esc(rec?.name ?? c.recordingServerId)}</td><td>${esc(c.managementServerId)}</td></tr>`;
-  }).join("");
-  const more = cams.length > limit ? `<div class="more">Showing ${limit} of ${cams.length}. Narrow the search to see more.</div>` : "";
-  return `<table><thead><tr><th>Camera</th><th>Model</th><th>IP</th><th>Recording server</th><th>Mgmt</th></tr></thead><tbody>${rows}</tbody></table>${more}`;
-}
-
-// ---- Screens ----
-
-function overview() {
-  const { managementServers: ms, recordingServers: rs, cameras: cs } = state.inventory;
-  const recOn = rs.filter(r => r.online).length, camOn = cs.filter(c => c.online).length;
-  const offlineRecs = rs.filter(r => !r.online);
-  return `
-    <h1>Environment overview</h1>
-    <p class="sub">Status across all management servers</p>
-    <div class="tiles">
-      <a class="card" href="#/servers"><div class="label">Management servers</div><div class="big">${ms.length}</div><div class="note">${[...new Set(ms.map(m => m.version).filter(Boolean))].join(", ")}</div></a>
-      <a class="card" href="#/servers"><div class="label">Recording servers</div><div class="big">${rs.length}</div><div class="note">${recOn} online</div></a>
-      <a class="card" href="#/cameras"><div class="label">Cameras</div><div class="big">${cs.length}</div><div class="note">${camOn} online</div></a>
-      <a class="card" href="#/cameras?status=offline"><div class="label">Cameras offline</div><div class="big ${cs.length - camOn ? "bad" : ""}">${cs.length - camOn}</div><div class="note">Click to see which</div></a>
-    </div>
-    <div class="grid2">
-      <div class="card"><h2>Recording servers</h2>${bar(recOn, rs.length)}
-        ${offlineRecs.length ? `<div class="note" style="margin-top:10px">Offline: ${offlineRecs.map(r => `<a style="color:var(--bad)" href="#/recording/${enc(r.id)}">${esc(r.name)}</a>`).join(", ")}</div>` : ""}</div>
-      <div class="card"><h2>Cameras</h2>${bar(camOn, cs.length)}</div>
-    </div>
-    <h2>Latest changes</h2>
-    ${changeList(state.changes, 8)}
-    ${state.changes.length > 8 ? `<a class="btn" href="#/changes">See all ${state.changes.length} changes</a>` : ""}`;
-}
-
-function servers() {
-  const cards = state.inventory.managementServers.map(m => {
-    const recs = recsOn(m.id), cams = state.inventory.cameras.filter(c => c.managementServerId === m.id);
-    const on = cams.filter(c => c.online).length;
-    return `<a class="card" href="#/servers/${enc(m.id)}">
-      <div class="label">Management server</div><h2 style="margin:4px 0">${esc(m.name)}</h2>
-      <div class="note">${esc(m.version ?? "")} · ${recs.length} recording servers (${recs.filter(r => r.online).length} online)</div>
-      ${bar(on, cams.length)}</a>`;
-  }).join("");
-  return `<h1>Servers</h1><p class="sub">Click a management server to see its recording servers</p><div class="cards">${cards}</div>`;
-}
-
-function managementServer(id, params) {
-  const m = byId(state.inventory.managementServers, id);
-  if (!m) return notFound("Management server", id);
-  const filter = params.get("status") ?? "all", q = (params.get("q") ?? "").toLowerCase();
-  const recs = recsOn(id)
-    .filter(r => filter === "all" || (filter === "online") === r.online)
-    .filter(r => !q || r.name.toLowerCase().includes(q) || (r.hostName ?? "").toLowerCase().includes(q));
-  const cards = recs.map(r => {
-    const cams = camsOn(r.id), on = cams.filter(c => c.online).length;
-    return `<a class="card" href="#/recording/${enc(r.id)}">
-      <div>${dot(r.online)}<strong>${esc(r.name)}</strong><span class="note" style="float:right">${cams.length} cams</span></div>
-      <div class="note">${esc(r.hostName ?? "")}</div>${bar(on, cams.length)}</a>`;
-  }).join("");
-  return `
-    <div class="crumbs"><a href="#/servers">Servers</a> / ${esc(m.name)}</div>
-    <h1>${esc(m.name)}</h1><p class="sub">Recording servers on this management server</p>
-    <div class="toolbar">
-      ${segment(["all", "online", "offline"], filter, "status")}
-      <input placeholder="Search recording servers…" value="${esc(params.get("q") ?? "")}" oninput="setParam('q', this.value)">
-    </div>
-    ${cards ? `<div class="cards">${cards}</div>` : `<p class="empty">No recording servers match.</p>`}`;
-}
-
-function recordingServer(id) {
-  const r = byId(state.inventory.recordingServers, id);
-  const history = state.changes.filter(e => e.id === id);
-  if (!r) return notFound("Recording server", id) + `<h2>History</h2>${changeList(history)}`;
-  const m = byId(state.inventory.managementServers, r.managementServerId);
-  const cams = camsOn(id);
-  return `
-    <div class="crumbs"><a href="#/servers">Servers</a> / <a href="#/servers/${enc(r.managementServerId)}">${esc(m?.name ?? r.managementServerId)}</a> / ${esc(r.name)}</div>
-    <h1>${dot(r.online)}${esc(r.name)}</h1><p class="sub">${esc(r.hostName ?? "")} · ${r.online ? "Online" : "Offline"}</p>
-    <div class="card" style="margin-bottom:20px"><h2>Cameras</h2>${bar(cams.filter(c => c.online).length, cams.length)}</div>
-    ${cameraTable(cams)}
-    <h2 style="margin-top:20px">Changes on this recording server</h2>
-    ${changeList(state.changes.filter(e => e.id === id || e.recordingServerId === id))}`;
-}
-
-function cameras(params) {
-  const filter = params.get("status") ?? "all", mgmt = params.get("mgmt") ?? "", q = (params.get("q") ?? "").toLowerCase();
-  const cams = state.inventory.cameras
-    .filter(c => filter === "all" || (filter === "online") === c.online)
-    .filter(c => !mgmt || c.managementServerId === mgmt)
-    .filter(c => !q || [c.name, c.ipAddress, c.macAddress, c.model].some(v => (v ?? "").toLowerCase().includes(q)))
-    .sort((a, b) => a.online - b.online || a.name.localeCompare(b.name));
-  const mgmtOptions = state.inventory.managementServers.map(m => `<option value="${esc(m.id)}" ${m.id === mgmt ? "selected" : ""}>${esc(m.name)}</option>`).join("");
-  return `
-    <h1>Cameras</h1><p class="sub">${cams.length} of ${state.inventory.cameras.length} cameras · offline first</p>
-    <div class="toolbar">
-      ${segment(["all", "online", "offline"], filter, "status")}
-      <select onchange="setParam('mgmt', this.value)"><option value="">All management servers</option>${mgmtOptions}</select>
-      <input placeholder="Search name, IP, MAC, model…" value="${esc(params.get("q") ?? "")}" oninput="setParam('q', this.value)">
-    </div>
-    ${cameraTable(cams)}`;
-}
-
-function camera(id) {
-  const c = byId(state.inventory.cameras, id);
-  const history = state.changes.filter(e => e.id === id || e.replacedId === id);
-  if (!c) return `<div class="crumbs"><a href="#/cameras">Cameras</a> / ${esc(id)}</div>
-    <h1><span class="dot gone"></span>${esc(history[0]?.name ?? id)}</h1>
-    <p class="sub">Not in the latest snapshot (removed or replaced)</p><h2>Change history</h2>${changeList(history)}`;
-  const r = byId(state.inventory.recordingServers, c.recordingServerId);
-  return `
-    <div class="crumbs"><a href="#/cameras">Cameras</a> / ${esc(c.name)}</div>
-    <h1>${dot(c.online)}${esc(c.name)}</h1><p class="sub">${c.online ? "Online" : "Offline"}</p>
-    <div class="card" style="margin-bottom:20px"><h2>Camera information</h2>
-      <dl class="info">
-        <div><dt>Model</dt><dd>${esc(c.model ?? "–")}</dd></div>
-        <div><dt>IP address</dt><dd>${esc(c.ipAddress ?? "–")}</dd></div>
-        <div><dt>MAC address</dt><dd>${esc(c.macAddress ?? "–")}</dd></div>
-        <div><dt>Firmware</dt><dd>${esc(c.firmware ?? "–")}</dd></div>
-        <div><dt>Recording server</dt><dd><a style="color:var(--ok)" href="#/recording/${enc(c.recordingServerId)}">${esc(r?.name ?? c.recordingServerId)}</a></dd></div>
-        <div><dt>Management server</dt><dd><a style="color:var(--ok)" href="#/servers/${enc(c.managementServerId)}">${esc(c.managementServerId)}</a></dd></div>
-      </dl></div>
-    <h2>Change history</h2>${changeList(history)}`;
-}
-
-function changes(params) {
-  const type = params.get("type") ?? "", mgmt = params.get("mgmt") ?? "", q = (params.get("q") ?? "").toLowerCase();
-  const list = state.changes
-    .filter(e => !type || e.type === type)
-    .filter(e => !mgmt || e.managementServerId === mgmt)
-    .filter(e => !q || e.name.toLowerCase().includes(q) || (e.recordingServerId ?? "").toLowerCase().includes(q));
-  const typeOptions = Object.entries(TYPE).map(([k, v]) => `<option value="${k}" ${k === type ? "selected" : ""}>${v[0].toUpperCase() + v.slice(1)}</option>`).join("");
-  const mgmtOptions = state.inventory.managementServers.map(m => `<option value="${esc(m.id)}" ${m.id === mgmt ? "selected" : ""}>${esc(m.name)}</option>`).join("");
-  return `
-    <h1>Change history</h1><p class="sub">Added, removed, offline, back online and possible replacements</p>
-    <div class="toolbar">
-      <select onchange="setParam('type', this.value)"><option value="">All change types</option>${typeOptions}</select>
-      <select onchange="setParam('mgmt', this.value)"><option value="">All management servers</option>${mgmtOptions}</select>
-      <input placeholder="Search name or recording server…" value="${esc(params.get("q") ?? "")}" oninput="setParam('q', this.value)">
-      <span class="spacer"></span><a class="btn" href="/api/changes.csv">Export CSV</a>
-    </div>
-    ${changeList(list)}`;
-}
-
-const notFound = (what, id) => `<h1>${what} not found</h1><p class="sub">${esc(id)} is not in the latest snapshot.</p>`;
-
-function segment(values, current, param) {
-  return `<span class="seg">${values.map(v =>
-    `<button class="${v === current ? "on" : ""}" onclick="setParam('${param}', '${v}')">${v[0].toUpperCase() + v.slice(1)}</button>`).join("")}</span>`;
-}
-
-// ---- Routing ----
-
-function parseHash() {
-  const [path, query = ""] = location.hash.slice(1).split("?");
-  return { parts: path.split("/").filter(Boolean).map(decodeURIComponent), params: new URLSearchParams(query) };
-}
-
-// Updates a filter in the URL without losing focus on the search box.
-function setParam(key, value) {
-  const { parts, params } = parseHash();
-  value ? params.set(key, value) : params.delete(key);
-  const focused = document.activeElement?.tagName === "INPUT";
-  history.replaceState(null, "", "#/" + parts.map(enc).join("/") + (params.toString() ? "?" + params : ""));
-  render();
-  if (focused) { const i = $view.querySelector("input"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
-}
-
-function render() {
-  const { parts, params } = parseHash();
-  const [page, id] = parts;
-  const screens = {
-    undefined: () => overview(),
-    servers: () => id ? managementServer(id, params) : servers(),
-    recording: () => recordingServer(id),
-    cameras: () => cameras(params),
-    camera: () => camera(id),
-    changes: () => changes(params),
-  };
-  $view.innerHTML = (screens[page] ?? overview)();
-  const section = { recording: "servers", camera: "cameras" }[page] ?? page ?? "";
-  document.querySelectorAll("nav a").forEach(a => a.classList.toggle("active", a.dataset.nav === section));
-}
-
-async function load() {
+let renderToken = 0;
+async function render() {
+  const token = ++renderToken;
+  const { page, id, params } = parse();
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('active', a.dataset.nav.split(' ').includes(page)));
+  const focused = document.activeElement?.id;
+  const caret = document.activeElement?.selectionStart;
+  if (!view.innerHTML) view.innerHTML = '<div class="loading">LASTER</div>';
   try {
-    const [inv, ch] = await Promise.all([fetch("/api/inventory"), fetch("/api/changes")]);
-    if (!inv.ok) throw new Error("No snapshot data yet");
-    state.inventory = await inv.json();
-    state.changes = await ch.json();
-    document.getElementById("snapshot-info").textContent = `Snapshot: ${when(state.inventory.takenAt)} (sample data)`;
-    render();
-  } catch (err) {
-    $view.innerHTML = `<h1>Can't load data</h1><p class="sub">${esc(err.message)}</p>`;
+    const pages = { '': dashboard, servers, server, cameras, camera, changes, alerts };
+    const html = await (pages[page] || notFound)(id, params);
+    if (token !== renderToken) return;
+    view.innerHTML = html;
+  } catch (e) {
+    view.innerHTML = `<div class="panel"><h2>Feil</h2><p>${esc(e.message)}</p></div>`;
+  }
+  if (focused) {
+    const el = document.getElementById(focused);
+    if (el) { el.focus(); if (caret != null && el.setSelectionRange) el.setSelectionRange(caret, caret); }
   }
 }
+window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
 
-window.addEventListener("hashchange", render);
-load();
+// ---------- shared pieces
+const STATUS = { online: 'Online', warning: 'Advarsel', offline: 'Offline', unstable: 'Ustabil', pending: 'Venter', removed: 'Fjernet', critical: 'Kritisk' };
+const pill = s => `<span class="pill ${s}">${STATUS[s] || s}</span>`;
+const dot = s => `<span class="dot ${s}"></span>`;
+
+/** Ring gauge whose colour moves gradually from cyan (0%) through yellow/orange (50%) to red (100%). */
+function gaugeColor(v) {
+  const stops = [[0, [0, 240, 255]], [50, [255, 176, 0]], [100, [255, 51, 88]]];
+  const x = Math.max(0, Math.min(100, v));
+  const [a, b] = x <= 50 ? [stops[0], stops[1]] : [stops[1], stops[2]];
+  const t = (x - a[0]) / (b[0] - a[0]);
+  return `rgb(${a[1].map((c, i) => Math.round(c + (b[1][i] - c) * t)).join(',')})`;
+}
+function gauge(label, value, size = 54) {
+  const r = size / 2 - 5, c = 2 * Math.PI * r, na = value == null;
+  const col = na ? 'var(--muted)' : gaugeColor(value);
+  return `<div class="gauge ${size > 60 ? 'lg' : ''} ${na ? 'na' : ''}" title="${label} ${pct(value)}">
+    <div class="ring"><svg width="${size}" height="${size}"><circle class="track" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="5"/>
+    <circle class="val" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="5" stroke="${col}" stroke-dasharray="${c}"
+      stroke-dashoffset="${na ? c : c * (1 - value / 100)}" style="filter:drop-shadow(0 0 3px ${col})"/></svg>
+    <div class="num" style="color:${col}">${na ? '—' : Math.round(value) + '%'}</div></div><div class="cap">${label}</div></div>`;
+}
+const gauges = (s, size) => `<div class="gauges">${gauge('CPU', s.cpu, size)}${gauge('RAM', s.ram, size)}${gauge('DISK', s.disk, size)}</div>`;
+
+function seg(key, current, options) {
+  return `<div class="seg">${options.map(([v, label, count]) =>
+    `<button class="${(current || '') === v ? 'on' : ''}" data-set="${key}" data-value="${v}">${label}${count != null ? `<span>${num(count)}</span>` : ''}</button>`).join('')}</div>`;
+}
+const search = (id, value, placeholder) => `<input type="search" id="${id}" data-search="q" value="${esc(value)}" placeholder="${placeholder}">`;
+
+function pager(total, page, size) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  if (pages <= 1) return `<div class="pager">${num(total)} treff</div>`;
+  return `<div class="pager"><button class="btn" data-set="page" data-value="${page - 1}" ${page <= 1 ? 'disabled' : ''}>‹ Forrige</button>
+    <span>Side ${page} av ${pages} · ${num(total)} treff</span>
+    <button class="btn" data-set="page" data-value="${page + 1}" ${page >= pages ? 'disabled' : ''}>Neste ›</button></div>`;
+}
+
+const KIND = { Camera: 'Kamera', RecordingServer: 'Recording-server', ManagementServer: 'Management-server' };
+const TYPE = {
+  Added: 'lagt til', Removed: 'fjernet', WentOffline: 'gikk offline', BackOnline: 'tilbake online',
+  PossibleReplacement: 'mulig byttet ut', Moved: 'flyttet', FirmwareChanged: 'fikk ny firmware',
+};
+const TYPE_FILTER = [['', 'Alle'], ['Added', 'Nye'], ['Removed', 'Fjernet'], ['WentOffline', 'Offline'], ['BackOnline', 'Tilbake'], ['Replaced', 'Byttet'], ['Moved', 'Flyttet'], ['FirmwareChanged', 'Firmware']];
+
+function unitLink(kind, id) { return kind === 'Camera' ? `#/camera/${enc(id)}` : `#/server/${enc(id)}`; }
+function changeTitle(c) { return `${KIND[c.kind]} ${TYPE[c.type]}`; }
+function changeDetail(c) {
+  if (c.type === 'PossibleReplacement') return `Kan ha erstattet et kamera som forsvant fra samme recording-server`;
+  if (c.type === 'Moved') return `Fra ${esc(c.detailName)} til ${esc(c.recordingServerName)}`;
+  if (c.type === 'FirmwareChanged') return `Firmware ${esc(c.detail)}`;
+  return '';
+}
+/** "Gjelder: CAM-x · REC-y · MGMT-z": the unit and its parents. */
+function appliesTo(c) {
+  const parts = [`<b>${esc(c.name)}</b>`];
+  if (c.kind === 'Camera' && c.recordingServerName) parts.push(esc(c.recordingServerName));
+  if (c.kind !== 'ManagementServer' && c.managementServerName) parts.push(esc(c.managementServerName));
+  return parts.join(' · ');
+}
+function alertParent(a) {
+  return a.kind === 'RecordingServer' ? `Recording-server · ${esc(a.managementServerName)}` : 'Management-server';
+}
+
+// ---------- comments (stored on the server, with edit history)
+let commentCache = [];
+async function loadComments() { commentCache = await api('/api/comments') || []; }
+function commentList(target) {
+  const list = commentCache.filter(c => c.target === target);
+  return `<div class="comments" data-target="${esc(target)}">${list.map(c => `
+    <div class="comment" data-id="${c.id}">
+      <div class="txt">${esc(c.text)}</div>
+      <div class="by"><span>${dt(c.createdAt)} · ${esc(c.createdBy)}</span>
+        ${c.updatedAt ? `<span>Sist endret ${dt(c.updatedAt)} · ${esc(c.updatedBy)}</span><a data-act="hist">Vis historikk (${c.history.length})</a>` : ''}
+        <a data-act="edit">Rediger</a><a data-act="del">Slett</a></div>
+      ${c.history.length ? `<ul class="hist" hidden>${[...c.history].reverse().map(h =>
+        `<li>${dt(h.changedAt)} · ${esc(h.changedBy)}<div class="txt">${esc(h.text)}</div></li>`).join('')}</ul>` : ''}
+    </div>`).join('')}</div>`;
+}
+const plusButton = (target, title = 'Legg til kommentar') => `<button class="plus" data-act="add" data-target="${esc(target)}" title="${title}">+</button>`;
+
+function commentForm(target, id, text = '') {
+  const f = document.createElement('form');
+  f.className = 'cform';
+  f.innerHTML = `<textarea placeholder="Skriv en kommentar…" required>${esc(text)}</textarea>
+    <div class="row"><button class="btn primary">${id ? 'Lagre endring' : 'Lagre kommentar'}</button><button type="button" class="btn" data-act="cancel">Avbryt</button></div>`;
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    const value = f.querySelector('textarea').value.trim();
+    if (!value) return;
+    if (id) await send('PUT', `/api/comments/${id}`, { text: value });
+    else await send('POST', '/api/comments', { target, text: value });
+    await loadComments();
+    render();
+  });
+  return f;
+}
+
+document.addEventListener('click', async e => {
+  const act = e.target.closest('[data-act]');
+  if (act) {
+    e.preventDefault(); e.stopPropagation();
+    const comment = act.closest('.comment');
+    switch (act.dataset.act) {
+      case 'add': {
+        const box = act.closest('.entryhead')?.parentElement.querySelector(`.comments[data-target="${CSS.escape(act.dataset.target)}"]`);
+        if (box && !box.querySelector('form')) { const f = commentForm(act.dataset.target); box.append(f); f.querySelector('textarea').focus(); }
+        return;
+      }
+      case 'cancel': act.closest('form').remove(); return;
+      case 'hist': comment.querySelector('.hist').hidden ^= true; return;
+      case 'edit': {
+        const c = commentCache.find(x => x.id === comment.dataset.id);
+        if (!comment.querySelector('form')) { const f = commentForm(c.target, c.id, c.text); comment.append(f); f.querySelector('textarea').focus(); }
+        return;
+      }
+      case 'del':
+        if (confirm('Slette kommentaren?')) { await send('DELETE', `/api/comments/${comment.dataset.id}`); await loadComments(); render(); }
+        return;
+      case 'add-server': openConnect(); return;
+      case 'remove-server': {
+        const { id, name } = act.dataset;
+        if (!confirm(`Fjerne ${name}?\n\nServeren og alle recording-servere og kameraer under den skjules fra oversikten. Det kan angres under Servere → Management.`)) return;
+        await send('DELETE', `/api/servers/${enc(id)}`);
+        toast(`${name} er fjernet`);
+        if (parse().page === 'server') location.hash = link('servers', { tab: 'management' }); else render();
+        return;
+      }
+      case 'restore-server':
+        await send('POST', `/api/servers/${enc(act.dataset.id)}/restore`);
+        toast('Serveren er tilbake');
+        render();
+        return;
+      case 'refresh': render(); toast('Oppdatert'); return;
+    }
+  }
+  const set = e.target.closest('[data-set]');
+  if (set) { e.preventDefault(); setParams({ [set.dataset.set]: set.dataset.value }); return; }
+  const row = e.target.closest('[data-href]');
+  if (row && !e.target.closest('a, button, form')) location.hash = row.dataset.href;
+});
+
+let searchTimer;
+document.addEventListener('input', e => {
+  if (!e.target.dataset.search) return;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => setParams({ [e.target.dataset.search]: e.target.value.trim() }), 250);
+});
+document.addEventListener('change', e => { if (e.target.dataset.select) setParams({ [e.target.dataset.select]: e.target.value }); });
+
+// ---------- add management server dialog
+const dlg = document.getElementById('connect-dialog');
+const form = document.getElementById('connect-form');
+function syncAuth() {
+  const current = form.authType.value === 'windows-current';
+  form.username.disabled = form.password.disabled = form.rememberPassword.disabled = current;
+}
+form.authType.addEventListener('change', syncAuth);
+function openConnect() { form.reset(); document.getElementById('connect-error').textContent = ''; syncAuth(); dlg.showModal(); form.address.focus(); }
+form.addEventListener('submit', async e => {
+  if (e.submitter?.value !== 'connect') return;
+  e.preventDefault();
+  try {
+    await send('POST', '/api/servers', {
+      address: form.address.value, authType: form.authType.value, username: form.username.value, password: form.password.value,
+      secureCommunication: form.secureCommunication.checked, rememberPassword: form.rememberPassword.checked, autoLogin: form.autoLogin.checked,
+    });
+    const added = form.address.value;
+    form.reset();
+    dlg.close();
+    toast(`${added} er lagt til`);
+    render();
+  } catch (err) { document.getElementById('connect-error').textContent = err.message; }
+});
+
+// ---------- DASHBOARD
+async function dashboard() {
+  const d = await api('/api/dashboard');
+  setFooter(d);
+  const r = d.recording, c = d.cameras;
+  const w = (n, t) => t ? (100 * n / t).toFixed(2) + '%' : 0;
+  return `
+  <div class="head"><div class="grow"><h1>Miljøoversikt</h1>
+    <p class="sub">Siste innsamling ${dt(d.takenAt)} · ${d.snapshotCount} innsamlinger siden ${dt(d.firstTakenAt)}</p></div>
+    <button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+
+  <div class="tiles">
+    <a class="tile" href="${link('servers', { tab: 'management' })}"><div class="label">Management-servere</div>
+      <div class="big">${num(d.management.total)}</div><div class="note">${num(d.management.online)} online</div>
+      <div class="ver">${d.management.versions.map(v => 'v' + esc(v)).join(' · ')}</div></a>
+    <a class="tile" href="${link('servers', { tab: 'recording' })}"><div class="label">Recording-servere</div>
+      <div class="big">${num(r.total)}</div><div class="note">${num(r.online)} online · ${num(r.warning)} advarsel · ${num(r.offline)} offline</div>
+      <div class="ver">${r.versions.map(v => 'v' + esc(v)).join(' · ')}</div></a>
+    <a class="tile" href="${link('cameras')}"><div class="label">Kameraer</div>
+      <div class="big">${num(c.total)}</div><div class="note">${num(c.online)} online · ${num(c.unstable)} ustabile · ${num(c.offline)} offline</div></a>
+    <a class="tile" href="${link('alerts')}"><div class="label">Aktive varsler</div>
+      <div class="big ${d.alertCount ? 'bad' : ''}">${num(d.alertCount)}</div><div class="note">Uløste hendelser · ${num(d.criticalCount)} kritiske</div></a>
+  </div>
+
+  <div class="grid2" style="margin-bottom:16px">
+    <div class="panel"><h2>Serverhelse <span class="right">${num(r.total)} recording-servere</span></h2>
+      <div class="bar"><i class="online" style="width:${w(r.online, r.total)}"></i><i class="warning" style="width:${w(r.warning, r.total)}"></i><i class="offline" style="width:${w(r.offline, r.total)}"></i></div>
+      <div class="legend">
+        <a class="online" href="${link('servers', { tab: 'recording', status: 'online' })}"><b>${num(r.online)}</b>${dot('online')}Online</a>
+        <a class="warning" href="${link('servers', { tab: 'recording', status: 'warning' })}"><b>${num(r.warning)}</b>${dot('warning')}Advarsel</a>
+        <a class="offline" href="${link('servers', { tab: 'recording', status: 'offline' })}"><b>${num(r.offline)}</b>${dot('offline')}Offline</a>
+      </div></div>
+    <div class="panel"><h2>Kamerahelse <span class="right">${num(c.total)} kameraer</span></h2>
+      <div class="bar"><i class="online" style="width:${w(c.online, c.total)}"></i><i class="unstable" style="width:${w(c.unstable, c.total)}"></i><i class="offline" style="width:${w(c.offline, c.total)}"></i></div>
+      <div class="legend">
+        <a class="online" href="${link('cameras', { status: 'online' })}"><b>${num(c.online)}</b>${dot('online')}Online</a>
+        <a class="unstable" href="${link('cameras', { status: 'unstable' })}"><b>${num(c.unstable)}</b>${dot('unstable')}Ustabil</a>
+        <a class="offline" href="${link('cameras', { status: 'offline' })}"><b>${num(c.offline)}</b>${dot('offline')}Offline</a>
+      </div></div>
+  </div>
+
+  <div class="panel"><h2>Ressursbruk <span class="right">snitt for recording-servere som er online</span></h2>${gauges(d.resources, 96)}</div>
+
+  <div class="grid2">
+    <div class="panel"><h2>Siste varsler <a class="right" href="${link('alerts')}">Se alle ›</a></h2>${alertFeed(d.alerts)}</div>
+    <div class="panel"><h2>Siste endringer i miljøet <a class="right" href="${link('changes')}">Se alle ›</a></h2>
+      <ul class="feed">${d.changes.map(ch => `<li><a href="${unitLink(ch.kind, ch.id)}">
+        <span class="dot ${ch.type === 'WentOffline' ? 'offline' : ch.type === 'Removed' ? 'removed' : ch.type === 'PossibleReplacement' ? 'warning' : 'online'}" style="margin-top:5px"></span>
+        <div class="what"><div class="t">${changeTitle(ch)}</div><div class="meta">${appliesTo(ch)}</div></div>
+        <div class="when">${dt(ch.detectedAt)}</div></a></li>`).join('') || '<li class="empty">Ingen endringer ennå</li>'}</ul></div>
+  </div>`;
+}
+
+function alertFeed(list) {
+  if (!list.length) return '<div class="empty">Ingen aktive varsler</div>';
+  return `<ul class="feed">${list.map(a => `<li><a href="#/server/${enc(a.id)}">
+    <span class="dot ${a.severity}" style="margin-top:5px"></span>
+    <div class="what"><div class="t">${esc(a.name)} · ${esc(a.message)}</div><div class="meta">${alertParent(a)}</div></div>
+    <div class="when">siden ${dt(a.since)}</div></a></li>`).join('')}</ul>`;
+}
+
+async function setFooter(d) {
+  d = d || await api('/api/dashboard');
+  if (!d) return;
+  document.getElementById('snapshot-info').innerHTML = `Siste innsamling<br>${dt(d.takenAt)}`;
+  document.getElementById('alert-badge').textContent = d.alertCount || '';
+}
+
+// ---------- SERVERE
+async function servers(_, p) {
+  const tab = p.get('tab') === 'management' ? 'management' : 'recording';
+  const status = p.get('status') || '', q = p.get('q') || '', mgmt = tab === 'recording' ? p.get('mgmt') || '' : '';
+  const qs = new URLSearchParams({ kind: tab, status, q, mgmt });
+  const [data, mgmtList, removed] = await Promise.all([
+    api(`/api/servers?${qs}`),
+    api('/api/servers?kind=management'),
+    tab === 'management' ? api('/api/servers/removed') : [],
+  ]);
+  const mgmtName = mgmt && (mgmtList.items.find(m => m.id === mgmt)?.name || mgmt);
+  const k = data.counts;
+
+  return `
+  <div class="crumbs"><a href="${link('servers', { tab: 'management' })}">Management-servere</a>${mgmt ? ` / ${esc(mgmtName)} / Recording-servere` : ''}</div>
+  <div class="head"><div class="grow"><h1>Servere</h1></div>
+    ${tab === 'management' ? '<button class="btn primary" data-act="add-server">+ Legg til server</button>' : ''}
+    <a class="btn" href="/api/servers.csv?${qs}">⇩ Eksporter CSV</a>
+    <button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+
+  <div class="tabs">
+    <a class="${tab === 'management' ? 'on' : ''}" href="${link('servers', { tab: 'management' })}">Management (${num(mgmtList.items.length)})</a>
+    <a class="${tab === 'recording' ? 'on' : ''}" href="${link('servers', { tab: 'recording' })}">Recording</a>
+  </div>
+  <div class="toolbar">
+    ${seg('status', status, [['', 'Alle', k.all], ['online', 'Online', k.online], ['warning', 'Advarsel', k.warning], ['offline', 'Offline', k.offline]])}
+    ${search('server-search', q, 'Søk navn, hostname, IP…')}
+    ${tab === 'recording' ? `<select data-select="mgmt"><option value="">Alle management-servere</option>${mgmtList.items.filter(m => !m.pending).map(m =>
+      `<option value="${m.id}" ${m.id === mgmt ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>` : ''}
+    ${mgmt ? `<span class="filterchip">Under ${esc(mgmtName)} <a href="#" data-set="mgmt" data-value="">✕</a></span>` : ''}
+  </div>
+  <div class="cards">${data.items.map(s => tab === 'management' ? mgmtCard(s) : recCard(s)).join('') || '<div class="empty">Listen er tom</div>'}</div>
+  ${removed.length ? `<div class="panel" style="margin-top:20px"><h2>Fjernede management-servere</h2>
+    <p class="note">Disse er skjult fra oversikten sammen med alt under dem.</p>
+    <div class="minis">${removed.map(r => `<span class="mini">${dot('removed')}${esc(r.name)}<button class="btn" style="margin-left:10px;padding:2px 8px" data-act="restore-server" data-id="${r.id}">Gjenopprett</button></span>`).join('')}</div></div>` : ''}`;
+}
+
+function mgmtCard(s) {
+  if (s.pending) return `<div class="card pending">
+    <div class="top">${dot('pending')}<span class="name">${esc(s.address)}</span>${pill('pending')}</div>
+    <div class="note">Lagt til. Venter på første innsamling, så her vises ingen data ennå.</div>
+    <div class="actions"><span class="note">Pålogging lagret kryptert</span>
+      <button class="btn danger" data-act="remove-server" data-id="${s.id}" data-name="${esc(s.address)}">Fjern server</button></div></div>`;
+  return `<div class="card link" data-href="#/server/${enc(s.id)}">
+    <div class="top">${dot(s.health)}<span class="name">${esc(s.name)}</span>${pill(s.health)}</div>
+    ${gauges(s)}
+    <dl class="kv"><dt>Milestone version</dt><dd>${esc(s.version || '—')}</dd><dt>Server uptime</dt><dd>${uptime(s.uptimeSeconds)}</dd></dl>
+    <div class="actions"><a href="${link('servers', { tab: 'recording', mgmt: s.id })}">${num(s.recordingServers)} recording-servere ›</a>
+      <a href="${link('cameras', { mgmt: s.id })}">${num(s.cameras)} kameraer ›</a></div>
+    <div class="actions"><span class="note">${esc(s.hostName || '')}</span>
+      <button class="btn danger" data-act="remove-server" data-id="${s.id}" data-name="${esc(s.name)}">Fjern server</button></div></div>`;
+}
+
+function recCard(s) {
+  return `<div class="card link" data-href="#/server/${enc(s.id)}">
+    <div class="top">${dot(s.health)}<span class="name">${esc(s.name)}</span>${pill(s.health)}</div>
+    <div class="parent">${esc(s.managementServerName)}</div>
+    ${gauges(s)}
+    <dl class="kv"><dt>Milestone version</dt><dd>${esc(s.version || '—')}</dd><dt>Server uptime</dt><dd>${s.online ? uptime(s.uptimeSeconds) : 'offline'}</dd>
+      <dt>Devicepack</dt><dd>${esc(s.devicePack || '—')}</dd><dt>Legacypack</dt><dd>${esc(s.legacyPack || '—')}</dd></dl>
+    <div class="actions"><a href="${link('cameras', { rec: s.id })}">${num(s.cameras)} kameraer ›</a>
+      ${s.camerasOffline ? `<span style="color:var(--red)">${num(s.camerasOffline)} offline</span>` : ''}
+      ${s.camerasUnstable ? `<span style="color:var(--amber)">${num(s.camerasUnstable)} ustabile</span>` : ''}</div></div>`;
+}
+
+// ---------- SERVER DETAIL
+async function server(id) {
+  const [d] = await Promise.all([api(`/api/servers/${enc(id)}`), loadComments()]);
+  if (!d) return `<a class="back" href="${link('servers')}">‹ Tilbake til servere</a><div class="panel"><h2>Server ikke funnet</h2>
+    <p class="note">Serveren finnes ikke i siste innsamling. Den kan være fjernet fra Milestone eller skjult her.</p></div>`;
+  const s = d.server, isMgmt = s.kind === 'management';
+  const cams = isMgmt ? null : await api(`/api/cameras?rec=${enc(id)}&pageSize=1000`);
+
+  return `
+  <div class="crumbs"><a href="${link('servers', { tab: 'management' })}">Management-servere</a> /
+    ${isMgmt ? esc(s.name) : `<a href="#/server/${enc(s.managementServerId)}">${esc(s.managementServerName)}</a> / <a href="${link('servers', { tab: 'recording', mgmt: s.managementServerId })}">Recording-servere</a> / ${esc(s.name)}`}</div>
+  <div class="head"><div class="grow"><h1>${esc(s.name)} <small>${isMgmt ? 'Management-server' : 'Recording-server'}</small></h1>
+    <p class="sub">${pill(s.health)} ${!s.online && s.lastSeenOnline ? `&nbsp;Sist sett online ${dt(s.lastSeenOnline)}` : ''}</p></div>
+    <button class="btn" data-act="refresh">⟳ Oppdater</button>
+    ${isMgmt ? `<button class="btn danger" data-act="remove-server" data-id="${s.id}" data-name="${esc(s.name)}">Fjern server</button>` : ''}</div>
+
+  <div class="detailgrid">
+    <div class="panel"><h2>Ressursbruk</h2>${gauges(s, 96)}</div>
+    <div class="panel"><h2>Windows</h2><dl class="info">
+      <div><dt>Hostname</dt><dd>${esc(s.hostName || '—')}</dd></div><div><dt>IP-adresse</dt><dd>${esc(s.ipAddress || '—')}</dd></div>
+      <div><dt>Windows-versjon</dt><dd>${esc(s.windowsVersion || '—')}</dd></div><div><dt>Oppetid</dt><dd>${s.online ? uptime(s.uptimeSeconds) : 'offline'}</dd></div></dl></div>
+    <div class="panel"><h2>Milestone</h2><dl class="info">
+      <div><dt>Milestone-versjon</dt><dd>${esc(s.version || '—')}</dd></div>
+      ${isMgmt ? `<div><dt>Recording-servere</dt><dd>${num(s.recordingServers)}</dd></div>` :
+        `<div><dt>Device pack</dt><dd>${esc(s.devicePack || '—')}</dd></div><div><dt>Legacy pack</dt><dd>${esc(s.legacyPack || '—')}</dd></div>`}
+      <div><dt>Antall kameraer</dt><dd>${num(s.cameras)} <span class="note">(${num(s.camerasOffline)} offline)</span></dd></div>
+      <div><dt>Sist oppdatert</dt><dd>${dt(d.takenAt)}</dd></div>
+      ${isMgmt ? '' : `<div><dt>Management-server</dt><dd><a href="#/server/${enc(s.managementServerId)}" style="color:var(--cyan)">${esc(s.managementServerName)}</a></dd></div>`}
+    </dl></div>
+  </div>
+
+  <div class="grid2" style="margin-bottom:16px">
+    <div class="panel"><h2>Varsler for denne serveren</h2>${alertFeed([...d.alerts])}</div>
+    <div class="panel"><h2>Endringshistorikk</h2>${changeEntries(d.changes, { compact: true })}</div>
+  </div>
+
+  ${isMgmt ? `<div class="panel"><h2>Recording-servere <a class="right" href="${link('servers', { tab: 'recording', mgmt: s.id })}">Vis som kort ›</a></h2>
+    <div class="minis">${d.recordingServers.map(r => `<a class="mini" href="#/server/${enc(r.id)}" title="CPU ${pct(r.cpu)} · RAM ${pct(r.ram)} · Disk ${pct(r.disk)}">${dot(r.health)}${esc(r.name)}<small>${num(r.cameras)} kam</small></a>`).join('')}</div></div>`
+  : `<div class="panel"><h2>Kameraer <a class="right" href="${link('cameras', { rec: s.id })}">Åpne i kameralisten ›</a></h2>${cameraTable(cams.items)}</div>`}`;
+}
+
+/** Change entries with a (+) on each for the user's own comments. Used on camera and server pages. */
+function changeEntries(list, { compact } = {}) {
+  if (!list.length) return '<div class="empty">Ingen endringer registrert</div>';
+  return `<ul class="timeline">${list.map(c => {
+    const target = `change:${c.key}`;
+    return `<li class="c-${c.type}"><div class="entry"><div class="entryhead"><div>
+      <a class="t" href="${unitLink(c.kind, c.id)}">${changeTitle(c)}</a>
+      ${compact ? `<div class="d">${appliesTo(c)}</div>` : ''}
+      ${changeDetail(c) ? `<div class="d">${changeDetail(c)}</div>` : ''}
+      ${c.type === 'PossibleReplacement' ? `<div class="d"><a style="color:var(--cyan)" href="#/camera/${enc(c.replacedId)}">Se kameraet som forsvant ›</a></div>` : ''}
+      <div class="meta">${dt(c.detectedAt)}</div></div>${plusButton(target)}</div>
+      ${commentList(target)}</div></li>`;
+  }).join('')}</ul>`;
+}
+
+function cameraTable(items) {
+  if (!items.length) return '<div class="empty">Ingen kameraer</div>';
+  return `<div class="tablewrap"><table><thead><tr><th>Status</th><th>Navn</th><th>Modell</th><th>IP-adresse</th><th>Recording-server</th><th>Management-server</th></tr></thead><tbody>
+    ${items.map(c => `<tr class="link" data-href="#/camera/${enc(c.id)}"><td>${dot(c.status)}${STATUS[c.status]}</td><td>${esc(c.name)}</td>
+      <td>${esc(c.model || '—')}</td><td>${esc(c.ipAddress || '—')}</td><td>${esc(c.recordingServerName)}</td><td>${esc(c.managementServerName)}</td></tr>`).join('')}
+  </tbody></table></div>`;
+}
+
+// ---------- KAMERAER
+async function cameras(_, p) {
+  const status = p.get('status') || '', q = p.get('q') || '', mgmt = p.get('mgmt') || '', rec = p.get('rec') || '';
+  const page = Math.max(1, +p.get('page') || 1);
+  const qs = new URLSearchParams({ status, q, mgmt, rec });
+  const [d, mgmtList, recInfo] = await Promise.all([
+    api(`/api/cameras?${qs}&page=${page}&pageSize=100`), api('/api/servers?kind=management'), rec ? api(`/api/servers/${enc(rec)}`) : null]);
+  const recName = recInfo?.server.name || rec;
+  const k = d.counts;
+  return `
+  ${rec ? `<div class="crumbs"><a href="${link('servers', { tab: 'recording' })}">Recording-servere</a> / <a href="#/server/${enc(rec)}">${esc(recName)}</a> / Kameraer</div>` : ''}
+  <div class="head"><div class="grow"><h1>Kameraer</h1></div>
+    <a class="btn" href="/api/cameras.csv?${qs}">⇩ Eksporter CSV</a><button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+  <div class="tiles">
+    ${[['', 'Totalt', k.all], ['online', 'Online', k.online], ['unstable', 'Ustabile', k.unstable], ['offline', 'Offline', k.offline]].map(([v, label, n]) =>
+      `<a class="tile" href="#" data-set="status" data-value="${v}" style="${status === v ? 'border-color:var(--cyan)' : ''}"><div class="label">${v ? dot(v) : ''}${label}</div>
+        <div class="big ${v === 'offline' && n ? 'bad' : ''}" style="${v === 'unstable' ? 'color:var(--amber);text-shadow:none' : ''}">${num(n)}</div></a>`).join('')}
+  </div>
+  <div class="toolbar">
+    ${seg('status', status, [['', 'Alle'], ['online', 'Online'], ['unstable', 'Ustabil'], ['offline', 'Offline']])}
+    ${search('camera-search', q, 'Søk navn, IP, MAC, modell…')}
+    <select data-select="mgmt"><option value="">Alle management-servere</option>${mgmtList.items.filter(m => !m.pending).map(m =>
+      `<option value="${m.id}" ${m.id === mgmt ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+    ${rec ? `<span class="filterchip">På ${esc(recName)} <a href="#" data-set="rec" data-value="">✕</a></span>` : ''}
+  </div>
+  ${cameraTable(d.items)}
+  ${pager(d.total, d.page, d.pageSize)}`;
+}
+
+// ---------- KAMERA DETAIL
+async function camera(id) {
+  const [d] = await Promise.all([api(`/api/cameras/${enc(id)}`), loadComments()]);
+  const back = `<a class="back" href="${link('cameras')}">‹ Tilbake til kameraer</a>`;
+  if (!d) return `${back}<div class="panel"><h2>Kamera ikke funnet</h2></div>`;
+  const c = d.camera;
+  const offlineTarget = `camera-offline:${c.id}`;
+  const lastSeen = c.lastSeenOnline ? dt(c.lastSeenOnline) : `før første innsamling (${dt(d.firstTakenAt)})`;
+  const banner = c.status === 'offline' ? `
+    <div class="alertbox"><div class="entryhead"><div><div class="t">⚠ Kamera offline</div>
+      <div>Sist sett online: ${lastSeen}</div></div>${plusButton(offlineTarget)}</div>
+      ${commentList(offlineTarget)}</div>`
+    : c.status === 'removed' ? `<div class="alertbox removed"><div class="t">Kameraet er ikke lenger i Milestone</div>
+      <div>Det finnes ikke i siste innsamling. Vist med siste kjente data.</div></div>` : '';
+
+  return `${back}
+  <div class="head"><div class="grow"><h1>${esc(c.name)}</h1><p class="sub">${pill(c.status)}</p></div>
+    <button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+  ${banner}
+  <div class="detailgrid">
+    <div class="panel"><h2>Live</h2><div class="live">Live-strøm ikke tilgjengelig i portal<br><br>Bruk XProtect Smart Client</div></div>
+    <div class="panel"><h2>Kamerainformasjon</h2><dl class="info">
+      <div><dt>Modell</dt><dd>${esc(c.model || '—')}</dd></div><div><dt>IP-adresse</dt><dd>${esc(c.ipAddress || '—')}</dd></div>
+      <div><dt>MAC-adresse</dt><dd>${esc(c.macAddress || '—')}</dd></div><div><dt>Oppløsning</dt><dd>${esc(c.resolution || '—')}</dd></div>
+      <div><dt>Firmware</dt><dd>${esc(c.firmware || '—')}</dd></div><div><dt>Status</dt><dd>${dot(c.status)}${STATUS[c.status]}</dd></div>
+      <div><dt>Recording-server</dt><dd><a style="color:var(--cyan)" href="#/server/${enc(c.recordingServerId)}">${esc(c.recordingServerName)}</a></dd></div>
+      <div><dt>Management-server</dt><dd><a style="color:var(--cyan)" href="#/server/${enc(c.managementServerId)}">${esc(c.managementServerName)}</a></dd></div>
+      <div><dt>Sist sett online</dt><dd>${c.status === 'online' || c.status === 'unstable' ? dt(d.takenAt) : lastSeen}</dd></div>
+    </dl></div>
+  </div>
+  <div class="panel"><h2>Varsler for dette kameraet</h2>${d.alerts.length ? alertFeed(d.alerts) : '<div class="empty">Ingen aktive varsler på kameraet eller serveren det tilhører</div>'}</div>
+  <div class="panel"><h2>Endringshistorikk</h2>${changeEntries(d.changes)}</div>`;
+}
+
+// ---------- ENDRINGER
+async function changes(_, p) {
+  const type = p.get('type') || '', kind = p.get('kind') || '', mgmt = p.get('mgmt') || '', q = p.get('q') || '';
+  const page = Math.max(1, +p.get('page') || 1);
+  const qs = new URLSearchParams({ type, kind, mgmt, q });
+  const [d, mgmtList] = await Promise.all([api(`/api/changes?${qs}&page=${page}&pageSize=100`), api('/api/servers?kind=management')]);
+  let lastDay = '';
+  const items = d.items.map(c => {
+    const dayLabel = day(c.detectedAt);
+    const sep = dayLabel !== lastDay ? `<li class="daysep">${dayLabel}</li>` : '';
+    lastDay = dayLabel;
+    return `${sep}<li class="c-${c.type}"><a class="entry" href="${unitLink(c.kind, c.id)}">
+      <div class="t">${changeTitle(c)}</div>
+      ${changeDetail(c) ? `<div class="d">${changeDetail(c)}</div>` : ''}
+      <div class="meta"><span>Gjelder: ${appliesTo(c)}</span><span>${dt(c.detectedAt)}</span></div></a></li>`;
+  }).join('');
+  return `
+  <div class="head"><div class="grow"><h1>Endringshistorikk</h1><p class="sub">Hva som er nytt, fjernet, byttet eller har endret status mellom innsamlingene</p></div>
+    <a class="btn" href="/api/changes.csv?${qs}">⇩ Eksporter CSV</a><button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+  <div class="toolbar">${seg('type', type, TYPE_FILTER)}</div>
+  <div class="toolbar">
+    ${seg('kind', kind, [['', 'Alle enheter'], ['Camera', 'Kameraer'], ['RecordingServer', 'Recording'], ['ManagementServer', 'Management']])}
+    ${search('change-search', q, 'Søk kamera eller server…')}
+    <select data-select="mgmt"><option value="">Alle management-servere</option>${mgmtList.items.filter(m => !m.pending).map(m =>
+      `<option value="${m.id}" ${m.id === mgmt ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+  </div>
+  ${items ? `<ul class="timeline">${items}</ul>` : '<div class="empty">Ingen endringer med dette filteret</div>'}
+  ${pager(d.total, d.page, d.pageSize)}`;
+}
+
+// ---------- VARSLER
+async function alerts(_, p) {
+  const severity = p.get('severity') || '';
+  const [all, list] = await Promise.all([api('/api/alerts'), api(`/api/alerts?severity=${severity}`)]);
+  return `
+  <div class="head"><div class="grow"><h1>Aktive varsler</h1><p class="sub">Servere som er offline eller bruker mye CPU, RAM eller disk (advarsel fra 85 %, kritisk fra 95 %)</p></div>
+    <button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+  <div class="toolbar">${seg('severity', severity, [['', 'Alle', all.length], ['critical', 'Kritisk', all.filter(a => a.severity === 'critical').length], ['warning', 'Advarsel', all.filter(a => a.severity === 'warning').length]])}</div>
+  <div class="panel">${alertFeed(list)}</div>`;
+}
+
+async function notFound() { return '<div class="panel"><h2>Siden finnes ikke</h2><a class="back" href="#/">‹ Til dashboard</a></div>'; }
+
+setFooter();
+render();

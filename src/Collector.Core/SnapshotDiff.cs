@@ -1,11 +1,12 @@
 namespace Collector.Core;
 
-public enum ChangeType { Added, Removed, WentOffline, BackOnline, PossibleReplacement }
+public enum ChangeType { Added, Removed, WentOffline, BackOnline, PossibleReplacement, Moved, FirmwareChanged }
 
-public enum ItemKind { RecordingServer, Camera }
+public enum ItemKind { ManagementServer, RecordingServer, Camera }
 
 /// <summary>One line in the change log.</summary>
 /// <param name="ReplacedId">Only for PossibleReplacement: the id of the camera that disappeared.</param>
+/// <param name="Detail">Moved: the previous recording server id. FirmwareChanged: "old → new".</param>
 public record ChangeEvent(
     ChangeType Type,
     ItemKind Kind,
@@ -14,7 +15,8 @@ public record ChangeEvent(
     string ManagementServerId,
     string? RecordingServerId,
     DateTimeOffset DetectedAt,
-    string? ReplacedId = null);
+    string? ReplacedId = null,
+    string? Detail = null);
 
 /// <summary>
 /// Compares two snapshots and lists what changed. Items are matched by their Milestone id,
@@ -28,6 +30,10 @@ public static class SnapshotDiff
         var events = new List<ChangeEvent>();
 
         events.AddRange(CompareItems(
+            previous.ManagementServers, current.ManagementServers, m => m.Id, m => m.Online,
+            (type, m) => new ChangeEvent(type, ItemKind.ManagementServer, m.Id, m.Name, m.Id, null, at)));
+
+        events.AddRange(CompareItems(
             previous.RecordingServers, current.RecordingServers, r => r.Id, r => r.Online,
             (type, r) => new ChangeEvent(type, ItemKind.RecordingServer, r.Id, r.Name, r.ManagementServerId, null, at)));
 
@@ -36,6 +42,7 @@ public static class SnapshotDiff
             (type, c) => new ChangeEvent(type, ItemKind.Camera, c.Id, c.Name, c.ManagementServerId, c.RecordingServerId, at));
         events.AddRange(cameraEvents);
         events.AddRange(PossibleReplacements(cameraEvents, at));
+        events.AddRange(CameraUpdates(previous.Cameras, current.Cameras, at));
 
         return events;
     }
@@ -78,6 +85,20 @@ public static class SnapshotDiff
             var added = group.Where(e => e.Type == ChangeType.Added).OrderBy(e => e.Name).ToList();
             foreach (var (gone, isNew) in removed.Zip(added))
                 yield return isNew with { Type = ChangeType.PossibleReplacement, ReplacedId = gone.Id, DetectedAt = at };
+        }
+    }
+
+    /// <summary>Same camera (same id), now on another recording server or with new firmware.</summary>
+    static IEnumerable<ChangeEvent> CameraUpdates(List<Camera> previous, List<Camera> current, DateTimeOffset at)
+    {
+        var before = previous.ToDictionary(c => c.Id);
+        foreach (var c in current)
+        {
+            if (!before.TryGetValue(c.Id, out var old)) continue;
+            if (old.RecordingServerId != c.RecordingServerId)
+                yield return new ChangeEvent(ChangeType.Moved, ItemKind.Camera, c.Id, c.Name, c.ManagementServerId, c.RecordingServerId, at, Detail: old.RecordingServerId);
+            if (old.Firmware is not null && c.Firmware is not null && old.Firmware != c.Firmware)
+                yield return new ChangeEvent(ChangeType.FirmwareChanged, ItemKind.Camera, c.Id, c.Name, c.ManagementServerId, c.RecordingServerId, at, Detail: $"{old.Firmware} → {c.Firmware}");
         }
     }
 }

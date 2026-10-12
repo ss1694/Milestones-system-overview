@@ -482,3 +482,6 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Dashboard runtime data (comments, added servers, encryption keys)
+src/Dashboard/data/

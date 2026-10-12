@@ -95,7 +95,42 @@ public class SnapshotDiffTests
 
         Assert.Equal(2, snapshots.Count);
         var events = SnapshotDiff.Compare(snapshots[0], snapshots[1]);
-        foreach (var type in Enum.GetValues<ChangeType>())
+        foreach (var type in new[] { ChangeType.Added, ChangeType.Removed, ChangeType.WentOffline, ChangeType.BackOnline, ChangeType.PossibleReplacement })
             Assert.Contains(events, e => e.Type == type);
+    }
+
+    [Fact]
+    public void Camera_on_another_recording_server_is_moved()
+    {
+        var e = Assert.Single(SnapshotDiff.Compare(Snap(Day1, Cam("A", rec: "REC-1")), Snap(Day2, Cam("A", rec: "REC-2"))));
+        Assert.Equal(ChangeType.Moved, e.Type);
+        Assert.Equal("REC-2", e.RecordingServerId);
+        Assert.Equal("REC-1", e.Detail);
+    }
+
+    [Fact]
+    public void New_firmware_is_logged_with_old_and_new_version()
+    {
+        var e = Assert.Single(SnapshotDiff.Compare(Snap(Day1, Cam("A") with { Firmware = "10.12" }), Snap(Day2, Cam("A") with { Firmware = "11.2" })));
+        Assert.Equal(ChangeType.FirmwareChanged, e.Type);
+        Assert.Equal("10.12 → 11.2", e.Detail);
+    }
+
+    [Fact]
+    public void Unstable_camera_is_still_online()
+    {
+        Assert.Empty(SnapshotDiff.Compare(Snap(Day1, Cam("A")), Snap(Day2, Cam("A") with { Status = "unstable" })));
+        Assert.Equal("unstable", (Cam("A") with { Status = "unstable" }).EffectiveStatus);
+        Assert.Equal("offline", (Cam("A", online: false) with { Status = "unstable" }).EffectiveStatus);
+    }
+
+    [Fact]
+    public void Management_server_added_is_logged()
+    {
+        var before = Snap(Day1);
+        var after = before with { TakenAt = Day2, ManagementServers = [.. before.ManagementServers, new("MGMT-2", "MGMT-2")] };
+        var e = Assert.Single(SnapshotDiff.Compare(before, after));
+        Assert.Equal(ItemKind.ManagementServer, e.Kind);
+        Assert.Equal(ChangeType.Added, e.Type);
     }
 }

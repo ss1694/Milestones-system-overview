@@ -1,23 +1,54 @@
 <!doctype html>
-<html lang="en">
+<html lang="nb">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Milestone Overview</title>
+<title>Milestone Oversikt</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <aside>
-  <div class="brand">MILESTONE<span>overview</span></div>
+  <a class="brand" href="#/"><b>MILESTONE</b><span>// MILJØOVERSIKT</span></a>
   <nav>
-    <a href="#/" data-nav="">Dashboard</a>
-    <a href="#/servers" data-nav="servers">Servers</a>
-    <a href="#/cameras" data-nav="cameras">Cameras</a>
-    <a href="#/changes" data-nav="changes">Changes</a>
+    <a href="#/" data-nav=""><i>▣</i>Dashboard</a>
+    <a href="#/servers" data-nav="servers server"><i>▤</i>Servere</a>
+    <a href="#/cameras" data-nav="cameras camera"><i>◉</i>Kameraer</a>
+    <a href="#/changes" data-nav="changes"><i>≋</i>Endringer</a>
+    <a href="#/alerts" data-nav="alerts"><i>⚠</i>Varsler <em id="alert-badge"></em></a>
   </nav>
-  <div class="foot" id="snapshot-info">Loading…</div>
+  <div class="foot"><div id="snapshot-info">Laster…</div><div class="demo">DEMODATA</div></div>
 </aside>
 <main id="view"></main>
+
+<dialog id="connect-dialog">
+  <form method="dialog" id="connect-form" autocomplete="off">
+    <div class="dlg-title">Connect to server</div>
+    <div class="dlg-body">
+      <label>Computer:<input name="address" placeholder="mgmt07.domene.local" required></label>
+      <label>Authentication:
+        <select name="authType">
+          <option value="windows-current">Windows authentication (current user)</option>
+          <option value="windows">Windows authentication</option>
+          <option value="basic">Basic authentication</option>
+        </select>
+      </label>
+      <label>User name:<input name="username" type="text"></label>
+      <label>Password:<input name="password" type="password"></label>
+      <div class="checks">
+        <label><input type="checkbox" name="secureCommunication" checked> Secure communication</label>
+        <label><input type="checkbox" name="rememberPassword"> Remember password</label>
+        <label><input type="checkbox" name="autoLogin"> Auto-login</label>
+      </div>
+      <p class="note">Brukernavn og passord lagres kryptert på denne serveren og vises aldri igjen. Bruk en bruker med kun lesetilgang.</p>
+      <p class="error" id="connect-error"></p>
+    </div>
+    <div class="dlg-actions">
+      <button class="btn primary" value="connect" id="connect-submit">Connect</button>
+      <button class="btn" value="cancel" formnovalidate>Close</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="app.js"></script>
 </body>
 </html>
