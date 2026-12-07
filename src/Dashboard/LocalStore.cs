@@ -14,6 +14,17 @@ public record Comment(string Id, string Target, string Text, DateTimeOffset Crea
 public record Connection(string Id, string Address, string AuthType, string? UsernameProtected, string? PasswordProtected,
     bool SecureCommunication, bool RememberPassword, bool AutoLogin, DateTimeOffset AddedAt, string AddedBy);
 
+/// <summary>How often data is collected and how often open screens refresh. Changed in the dashboard under Settings.</summary>
+/// <param name="CollectEveryMinutes">Start the collector this often (0 = off: rely on the collector's own schedule).</param>
+/// <param name="ScreenRefreshSeconds">How often open browsers check for a new snapshot.</param>
+public record RefreshSettings(int CollectEveryMinutes, int ScreenRefreshSeconds)
+{
+    public const int MinCollectMinutes = 1, MaxCollectMinutes = 1440, MinScreenSeconds = 5, MaxScreenSeconds = 3600;
+    public RefreshSettings Clamped() => new(
+        CollectEveryMinutes <= 0 ? 0 : Math.Clamp(CollectEveryMinutes, MinCollectMinutes, MaxCollectMinutes),
+        Math.Clamp(ScreenRefreshSeconds, MinScreenSeconds, MaxScreenSeconds));
+}
+
 /// <summary>
 /// The dashboard's own data (comments, added servers, removed servers), kept as JSON files in the data folder.
 /// Will move into the local database once that choice is made.
@@ -127,5 +138,20 @@ public class LocalStore(string folder, IDataProtectionProvider protection)
             var all = Read<HashSet<string>>("removed-servers.json");
             if (removed ? all.Add(id) : all.Remove(id)) Write("removed-servers.json", all);
         }
+    }
+
+    // ---- refresh settings (defaults come from appsettings.json until someone changes them in the dashboard)
+    public RefreshSettings Settings(RefreshSettings defaults)
+    {
+        var path = Path.Combine(folder, "settings.json");
+        lock (gate)
+            return File.Exists(path) ? JsonSerializer.Deserialize<RefreshSettings>(File.ReadAllText(path), Json)?.Clamped() ?? defaults : defaults;
+    }
+
+    public RefreshSettings SaveSettings(RefreshSettings s)
+    {
+        s = s.Clamped();
+        lock (gate) Write("settings.json", s);
+        return s;
     }
 }
