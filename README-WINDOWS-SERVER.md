@@ -23,7 +23,7 @@ The package contains **no user accounts, passwords or encryption keys.** These a
 - The screens are in Norwegian.
 - **Out of the box it shows demo data.** The dashboard program itself does not talk to Milestone. Real data comes from the included collector script (section 10), which reads Milestone with the MilestonePSTools PowerShell module and drops snapshot files in a folder the dashboard reads. **The collector has not yet been tested against a real Milestone system** – please run it by hand first.
 - The **Add server** form in the dashboard only saves an address and login (encrypted) for later; it does **not** connect. Use `collector\servers.json` for the collector instead.
-- CPU/RAM/disk, uptime and Windows version are demo values; the collector does not read them yet, so with real data those fields are empty.
+- CPU, RAM, disk, uptime and Windows version are read from each server's Windows performance counters, the same source Milestone's System Monitor uses (Milestone has no API for them). If a server can't be read, its gauges stay empty. See section 10, step 2.
 - By design it **never changes anything in Milestone**. The collector script only reads.
 - Logins are the dashboard's own local users (Admin / Viewer). Active Directory / Windows login to the dashboard is not built.
 - There is no database yet. History comes from snapshot files (see section 9).
@@ -185,7 +185,7 @@ It is **read-only**: it uses only `Connect-`, `Get-` and `Disconnect-` Milestone
 
 What it fills in: management server name, version and computer name; recording server name and host name; camera ID, name, recording server, online/offline, hardware model and IP (from the hardware address). With `-IncludeHardwareDetails` also MAC address and firmware (one extra call per hardware device, so slower – try it on one server first).
 
-What stays empty with real data: CPU, RAM, disk, uptime, Windows version, device pack, recording server version, camera resolution, and the "unstable" camera status. Versions are shown as Milestone reports them (e.g. `23.3.0.1`).
+What stays empty with real data: device pack, recording server version, camera resolution, and the "unstable" camera status. Versions are shown as Milestone reports them (e.g. `23.3.0.1`).
 
 IDs: recording servers and cameras use their Milestone GUIDs, so a renamed camera is not "removed + added". Each management server is identified by the host name you write in `servers.json` – don't change that address later, or it shows up as a new server.
 
@@ -222,6 +222,13 @@ Get-Command Connect-ManagementServer   # should list the command
 1. Create (or pick) an AD service account, e.g. `DOMAIN\svc-milestone-ro`.
 2. In Milestone Management Client, add it to a role that can **read** the management server, recording servers, hardware and cameras (on each of the 8 management servers, or via your usual role setup). It does not need rights to change anything.
 3. On the collector server, the account needs the "Log on as a batch job" right (normally granted when you register the scheduled task with its password) and Modify rights on `C:\MilestoneDashboard\collector` (for its `logs` and `state` folders) and `C:\MilestoneDashboard\snapshots`.
+4. **For CPU, RAM, disk and uptime** (optional; without it these gauges stay empty and everything else works). On every management and recording server:
+   - add the account to the local group **Performance Monitor Users** (read-only access to performance counters),
+   - make sure the **Remote Registry** service is running (Windows uses it for remote performance counters),
+   - allow the firewall rule group **Performance Logs and Alerts** and **Windows Remote Management** from the dashboard server,
+   - for total memory and Windows version, the account needs remote WMI/CIM read access (for example the local group **Remote Management Users**, or WMI namespace `root\cimv2` read rights).
+
+   Test from the dashboard server, as the service account: `Get-Counter -ComputerName REC01 -Counter '\Processor(_Total)\% Processor Time'` and `Get-CimInstance Win32_OperatingSystem -ComputerName REC01`. The collector log shows "Server health: read X of Y servers". It gives up after 180 seconds per run (`-ServerHealthTimeoutSeconds`), and `-SkipServerHealth` turns it off.
 
 ### Step 3: List your management servers
 
@@ -306,6 +313,6 @@ dotnet publish src/Dashboard -c Release -r win-x64 --self-contained true -o out
 1. The collector log (`collector\logs\collector-<date>.log`) from the first manual run, and how long it took.
 2. Your XProtect version and product, and whether anything on the dashboard looks wrong compared with Management Client.
 3. If you'd rather we read through the Configuration/REST API or the MIP SDK instead of MilestonePSTools, tell us.
-4. Where you want CPU/RAM/disk and uptime to come from (Milestone or Windows), so we can add them.
+4. Whether the CPU/RAM/disk and uptime values match what you see in Milestone's System Monitor.
 
 Please don't send passwords or credentials by email.

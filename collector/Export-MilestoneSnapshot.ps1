@@ -24,9 +24,13 @@
     copied unchanged from its last successful run (kept in -StateFolder), so the dashboard does not report thousands
     of cameras as "removed" because of one failed login.
 
-    Fields the dashboard can show but this script does NOT fill (left empty/null): CPU, RAM, disk, boot time /
-    uptime, Windows version, device pack, recording server version, camera resolution, and the camera status
-    "unstable". MAC address and firmware are only filled with -IncludeHardwareDetails (slower).
+    5. After all management servers: reads CPU, RAM, disk and uptime of every online management and recording
+       server from the same Windows performance counters that Milestone's System Monitor uses (Get-Counter),
+       plus total memory and Windows version (Get-CimInstance). Read-only. If a server can't be read, its values
+       are left empty and the run continues. Turn off with -SkipServerHealth.
+
+    Fields the dashboard can show but this script does NOT fill (left empty/null): device pack, recording server
+    version, camera resolution, and the camera status "unstable". MAC address and firmware are only filled with -IncludeHardwareDetails (slower).
 
     Requirements: Windows PowerShell 5.1, .NET Framework 4.7.2, the MilestonePSTools module, and an account
     with read access in Milestone. UNTESTED against a real Milestone system at the time of writing; run it by hand
@@ -59,6 +63,13 @@
     Also read MAC address and firmware for each hardware device (Get-HardwareSetting). One extra call per
     hardware device, so much slower on large systems.
 
+.PARAMETER SkipServerHealth
+    Don't read CPU, RAM, disk and uptime from the servers.
+
+.PARAMETER ServerHealthTimeoutSeconds
+    Maximum time for reading CPU/RAM/disk/uptime from all servers together. Default 180. Servers not read in time
+    are left empty for that run (servers are read in random order, so a different set is missed each time).
+
 .PARAMETER NoCompress
     Write plain .json instead of .json.gz.
 
@@ -82,6 +93,8 @@ param(
     [System.Management.Automation.PSCredential] $Credential,
     [switch]   $SecureOnly,
     [switch]   $IncludeHardwareDetails,
+    [switch]   $SkipServerHealth,
+    [int]      $ServerHealthTimeoutSeconds = 180,
     [switch]   $NoCompress,
     [string]   $LogFolder,
     [string]   $StateFolder
@@ -321,6 +334,88 @@ foreach ($srv in $failed) {
         Write-Log 'WARN' ("{0}: no earlier successful run, so no recording servers/cameras to keep" -f $mgmtId)
     }
     $mgmtList.Add([ordered]@{ id = $mgmtId; name = $name; version = $version; online = $false })
+}
+
+# ---------- CPU, RAM, disk and uptime from the servers' performance counters (the source Milestone's System
+# Monitor uses; Milestone has no API for these). Read-only. Runs in a background job with a time limit, so one
+# slow or unreachable server can't hold up the snapshot. Needs: the account running this can read performance
+# counters remotely (member of "Performance Monitor Users" on each server, Remote Registry running, firewall
+# open for remote performance monitoring) and, for total memory/Windows version, WMI/CIM access.
+if (-not $SkipServerHealth) {
+    $healthTargets = New-Object System.Collections.Generic.List[object]
+    foreach ($x in $mgmtList) { if ($x['online'] -and $x['hostName']) { $healthTargets.Add($x) } }
+    foreach ($x in $recList) { if ($x['online'] -and $x['hostName']) { $healthTargets.Add($x) } }
+    $hosts = @($healthTargets | ForEach-Object { ([string]$_['hostName']).ToLowerInvariant() } | Sort-Object -Unique)
+    if ($hosts.Count -gt 0) {
+        $tHealth = Get-Date
+        # The job writes each value as soon as it has it, so values read before a timeout are still used.
+        $job = Start-Job -ArgumentList (, $hosts) -ScriptBlock {
+            param([string[]] $Hosts)
+            function Out-Value($HostName, $Key, $Value) { [pscustomobject]@{ Host = $HostName; Key = $Key; Value = $Value } }
+            function Find-Host([string] $Name) {
+                $n = $Name.ToLowerInvariant()
+                @($Hosts | Where-Object { $_ -eq $n -or $_.Split('.')[0] -eq $n.Split('.')[0] })[0]
+            }
+            # 1. Total memory, boot time and Windows version: one CIM call for all servers (runs in parallel).
+            try {
+                foreach ($os in @(Get-CimInstance -ClassName Win32_OperatingSystem -ComputerName $Hosts -OperationTimeoutSec 20 -ErrorAction SilentlyContinue -ErrorVariable cimErrs)) {
+                    $h = Find-Host ([string]$os.PSComputerName); if (-not $h) { continue }
+                    Out-Value $h 'totalMB' ([double]$os.TotalVisibleMemorySize / 1024)
+                    Out-Value $h 'caption' ([string]$os.Caption)
+                    Out-Value $h 'boot' $os.LastBootUpTime
+                }
+                foreach ($e in @($cimErrs | Select-Object -First 3)) { Out-Value '' 'error' ("CIM: " + [string]$e) }
+            } catch { Out-Value '' 'error' ("CIM: " + [string]$_) }
+            # 2. Performance counters, one server at a time, so one unreachable server can't break the others.
+            $paths = '\Processor(_Total)\% Processor Time', '\Memory\Available MBytes',
+                     '\LogicalDisk(_Total)\% Free Space', '\System\System Up Time'
+            $errCount = 0
+            foreach ($h in @($Hosts | Get-Random -Count $Hosts.Count)) {
+                try {
+                    $set = Get-Counter -ComputerName $h -Counter $paths -MaxSamples 1 -ErrorAction Stop
+                    foreach ($cs in @($set.CounterSamples)) {
+                        $c = ([string]$cs.Path).ToLowerInvariant()
+                        if ($c -like '*\processor(*') { Out-Value $h 'cpu' ([double]$cs.CookedValue) }
+                        elseif ($c -like '*\memory\*') { Out-Value $h 'availMB' ([double]$cs.CookedValue) }
+                        elseif ($c -like '*\logicaldisk(*') { Out-Value $h 'diskFree' ([double]$cs.CookedValue) }
+                        elseif ($c -like '*\system\*') { Out-Value $h 'upSeconds' ([double]$cs.CookedValue) }
+                    }
+                } catch {
+                    $errCount++
+                    if ($errCount -le 3) { Out-Value '' 'error' ("Counters on {0}: {1}" -f $h, $_.Exception.Message) }
+                }
+            }
+        }
+        $done = Wait-Job -Job $job -Timeout $ServerHealthTimeoutSeconds
+        if (-not $done) {
+            Stop-Job -Job $job
+            Write-Log 'WARN' ("Server health: not finished after {0} s; using what was read so far" -f $ServerHealthTimeoutSeconds)
+        }
+        $vals = @{}
+        foreach ($o in @(Receive-Job -Job $job -ErrorAction SilentlyContinue)) {
+            if ($null -eq $o -or $null -eq $o.PSObject.Properties['Key']) { continue }
+            if ($o.Key -eq 'error') { Write-Log 'WARN' ("Server health: {0}" -f $o.Value); continue }
+            if (-not $vals.ContainsKey($o.Host)) { $vals[$o.Host] = @{} }
+            $vals[$o.Host][$o.Key] = $o.Value
+        }
+        $read = 0
+        foreach ($t in $healthTargets) {
+            $h = ([string]$t['hostName']).ToLowerInvariant()
+            if (-not $vals.ContainsKey($h)) { continue }
+            $v = $vals[$h]
+            if ($v.ContainsKey('cpu')) { $t['cpu'] = [math]::Round([math]::Min(100.0, [math]::Max(0.0, [double]$v['cpu'])), 1) }
+            if ($v.ContainsKey('diskFree')) { $t['disk'] = [math]::Round(100 - [double]$v['diskFree'], 1) }
+            if ($v.ContainsKey('availMB') -and $v.ContainsKey('totalMB') -and [double]$v['totalMB'] -gt 0) {
+                $t['ram'] = [math]::Round(100 * (1 - [double]$v['availMB'] / [double]$v['totalMB']), 1)
+            }
+            if ($v.ContainsKey('boot') -and $v['boot']) { $t['bootTime'] = ([datetime]$v['boot']).ToString('yyyy-MM-ddTHH:mm:sszzz') }
+            elseif ($v.ContainsKey('upSeconds')) { $t['bootTime'] = $takenAt.AddSeconds(-[double]$v['upSeconds']).ToString('yyyy-MM-ddTHH:mm:sszzz') }
+            if ($v.ContainsKey('caption') -and $v['caption']) { $t['windowsVersion'] = ([string]$v['caption'] -replace '^Microsoft\s+', '') }
+            $read++
+        }
+        Write-Log 'INFO' ("Server health: read {0} of {1} servers in {2:n0} s" -f $read, $hosts.Count, ((Get-Date) - $tHealth).TotalSeconds)
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ---------- write the snapshot (temp name first, so the dashboard never reads a half-written file)
