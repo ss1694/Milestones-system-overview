@@ -26,25 +26,69 @@ var store = app.Services.GetRequiredService<LocalStore>();
 var folder = app.Configuration["SnapshotFolder"] ?? "demo-data";
 if (!Path.IsPathRooted(folder)) folder = Path.Combine(AppContext.BaseDirectory, folder);
 
-Inventory? cached = null;
-string cacheKey = "";
-var cacheGate = new object();
-Inventory Inv()
+var feed = new SnapshotFeed(folder, store, app.Configuration.GetValue("HistoryDays", 14), app.Logger);
+Inventory Inv() => feed.Get();
+_ = Task.Run(() => { try { feed.Get(); } catch (Exception e) { app.Logger.LogWarning("Reading snapshots failed: {Error}", e.Message); } }); // warm up while the server starts
+
+// Defaults for how often data is collected and screens refresh; changed later in the dashboard under Settings.
+var defaultSettings = new RefreshSettings(app.Configuration.GetValue("CollectEveryMinutes", 5), app.Configuration.GetValue("RefreshSeconds", 30)).Clamped();
+RefreshSettings Settings() => store.Settings(defaultSettings);
+
+// The dashboard can start the collector itself, on the interval above and from the "Collect now" button,
+// by running the collector's Windows scheduled task. Leave CollectTaskName empty to switch this off
+// (the collector then runs on its own schedule). The collector is what reads Milestone, read-only.
+var collectTask = app.Configuration["CollectTaskName"];
+var canCollect = OperatingSystem.IsWindows() && !string.IsNullOrWhiteSpace(collectTask);
+var collectCooldown = TimeSpan.FromSeconds(Math.Max(30, app.Configuration.GetValue("CollectCooldownSeconds", 60)));
+DateTime lastCollect = DateTime.MinValue;
+var collectGate = new object();
+
+/// Starts the collector task, at most once per cooldown. Returns null when started, otherwise why not.
+string? StartCollect()
 {
-    var files = FileSnapshotSource.Files(folder).OrderBy(f => f).ToList();
-    var key = string.Join('|', files.Select(f => $"{f}:{File.GetLastWriteTimeUtc(f).Ticks}")) + $"#{store.Version}";
-    lock (cacheGate)
+    if (!canCollect) return "Collect now is not set up (CollectTaskName).";
+    lock (collectGate)
     {
-        if (cached is null || key != cacheKey)
-        {
-            var removed = store.RemovedServers();
-            var snaps = files.Select(FileSnapshotSource.Load).Select(s => Inventory.Without(s, removed)).OrderBy(s => s.TakenAt).ToList();
-            cached = Inventory.Build(snaps);
-            cacheKey = key;
-        }
-        return cached;
+        var wait = lastCollect + collectCooldown - DateTime.UtcNow;
+        if (wait > TimeSpan.Zero) return $"A collection was just started. Try again in {Math.Ceiling(wait.TotalSeconds)} s.";
+        lastCollect = DateTime.UtcNow;
+    }
+    try
+    {
+        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("schtasks.exe", ["/Run", "/TN", collectTask!])
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        var err = p.StandardError.ReadToEnd();
+        p.WaitForExit(10_000);
+        if (p.ExitCode == 0) { app.Logger.LogInformation("Started collector task {Task}", collectTask); return null; }
+        app.Logger.LogWarning("Could not start collector task {Task}: {Error}", collectTask, err.Trim());
+        return $"Could not start the collector task: {err.Trim()}";
+    }
+    catch (Exception e)
+    {
+        app.Logger.LogWarning("Could not start collector task {Task}: {Error}", collectTask, e.Message);
+        return $"Could not start the collector task: {e.Message}";
     }
 }
+
+// Timed collection: when the newest snapshot is older than the interval, start the collector.
+// Counting from the newest snapshot means the collector's own schedule (if still on) is never doubled up.
+if (canCollect)
+    _ = Task.Run(async () =>
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        while (await timer.WaitForNextTickAsync(app.Lifetime.ApplicationStopping))
+        {
+            try
+            {
+                var every = Settings().CollectEveryMinutes;
+                if (every <= 0) continue;
+                var newest = Inv().Latest.TakenAt.UtcDateTime;
+                var since = DateTime.UtcNow - (newest > lastCollect ? newest : lastCollect);
+                if (since >= TimeSpan.FromMinutes(every)) StartCollect();
+            }
+            catch (Exception e) { app.Logger.LogWarning("Timed collection failed: {Error}", e.Message); }
+        }
+    });
 
 string CurrentUser(HttpContext ctx) => ctx.User.Identity?.IsAuthenticated == true ? ctx.User.Identity.Name! : Environment.UserName;
 
@@ -59,13 +103,42 @@ static IResult Csv(string fileName, string header, IEnumerable<IEnumerable<objec
         double d => d.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture),
         _ => v.ToString()!.IndexOfAny([';', '"', '\n']) >= 0 ? $"\"{v.ToString()!.Replace("\"", "\"\"")}\"" : v.ToString()!,
     };
-    // Semicolons and a BOM so Excel with Norwegian settings opens it in columns.
+    // Semicolons and a BOM so Excel with Norwegian/European settings opens it in columns.
     var csv = header + "\r\n" + string.Join("\r\n", rows.Select(r => string.Join(';', r.Select(Cell))));
     return Results.File(Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(csv)).ToArray(), "text/csv", fileName);
 }
 
 app.UseDefaultFiles();
 app.UseStaticFiles();
+// API answers must never come from the browser's cache, or "refresh" would show old data.
+app.Use((ctx, next) =>
+{
+    if (ctx.Request.Path.StartsWithSegments("/api")) ctx.Response.Headers.CacheControl = "no-store";
+    return next();
+});
+
+// ---------- refresh and settings
+app.MapGet("/api/status", () =>
+{
+    var inv = Inv();
+    var set = Settings();
+    return Results.Ok(new
+    {
+        inv.Latest.TakenAt, inv.SnapshotCount, inv.FirstTakenAt, inv.AlertCount,
+        set.ScreenRefreshSeconds, set.CollectEveryMinutes, CanCollect = canCollect,
+        Demo = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "demo-data",
+    });
+});
+
+app.MapPost("/api/collect", () => StartCollect() is { } why ? Results.Problem(why, statusCode: canCollect ? 429 : 404) : Results.Accepted());
+
+app.MapGet("/api/settings", () => Results.Ok(new
+{
+    Settings = Settings(), CanCollect = canCollect, CollectTaskName = collectTask,
+    Limits = new { RefreshSettings.MinCollectMinutes, RefreshSettings.MaxCollectMinutes, RefreshSettings.MinScreenSeconds, RefreshSettings.MaxScreenSeconds },
+}));
+
+app.MapPut("/api/settings", (RefreshSettings s) => Results.Ok(store.SaveSettings(s)));
 
 // ---------- dashboard
 app.MapGet("/api/dashboard", () =>
@@ -89,7 +162,7 @@ app.MapGet("/api/dashboard", () =>
             Unstable = inv.Cameras.Count(c => c.Status == "unstable"), Offline = inv.Cameras.Count(c => c.Status == "offline"),
         },
         Resources = new { Cpu = Avg(s => s.Cpu), Ram = Avg(s => s.Ram), Disk = Avg(s => s.Disk) },
-        AlertCount = inv.Alerts.Count,
+        AlertCount = inv.AlertCount,
         CriticalCount = inv.Alerts.Count(a => a.Severity == "critical"),
         Alerts = inv.Alerts.Take(8),
         Changes = inv.Changes.Take(8),
@@ -125,10 +198,10 @@ app.MapGet("/api/servers", (string? kind, string? status, string? q, string? mgm
 
 app.MapGet("/api/servers.csv", (string? kind, string? status, string? q, string? mgmt) =>
     (kind ?? "recording") == "management"
-        ? Csv("management-servere.csv", "Navn;Status;Milestone-versjon;Oppetid (dager);CPU %;RAM %;Disk %;Hostname;IP;Windows-versjon;Recording-servere;Kameraer",
+        ? Csv("management-servers.csv", "Name;Status;Milestone version;Uptime (days);CPU %;RAM %;Disk %;Hostname;IP;Windows version;Recording servers;Cameras",
             FilterServers(kind, status, q, mgmt).Select(s => new object?[] { s.Name, s.Health, s.Version, s.UptimeSeconds is { } u ? Math.Round(u / 86400, 1) : null,
                 s.Cpu, s.Ram, s.Disk, s.HostName, s.IpAddress, s.WindowsVersion, s.RecordingServers, s.Cameras }))
-        : Csv("recording-servere.csv", "Navn;Management-server;Status;Milestone-versjon;Devicepack;Legacypack;Oppetid (dager);CPU %;RAM %;Disk %;Hostname;IP;Windows-versjon;Kameraer;Online;Ustabile;Offline",
+        : Csv("recording-servers.csv", "Name;Management server;Status;Milestone version;Device pack;Legacy pack;Uptime (days);CPU %;RAM %;Disk %;Hostname;IP;Windows version;Cameras;Online;Unstable;Offline",
             FilterServers(kind, status, q, mgmt).Select(s => new object?[] { s.Name, s.ManagementServerName, s.Health, s.Version, s.DevicePack, s.LegacyPack,
                 s.UptimeSeconds is { } u ? Math.Round(u / 86400, 1) : null, s.Cpu, s.Ram, s.Disk, s.HostName, s.IpAddress, s.WindowsVersion,
                 s.Cameras, s.CamerasOnline, s.CamerasUnstable, s.CamerasOffline })));
@@ -171,8 +244,8 @@ app.MapPost("/api/servers/{id}/restore", (string id) => { store.SetRemoved(id, f
 
 app.MapPost("/api/servers", (NewServer req, HttpContext ctx) =>
 {
-    if (string.IsNullOrWhiteSpace(req.Address)) return Results.BadRequest("Serveradresse mangler");
-    if (req.AuthType != "windows-current" && string.IsNullOrWhiteSpace(req.Username)) return Results.BadRequest("Brukernavn mangler");
+    if (string.IsNullOrWhiteSpace(req.Address)) return Results.BadRequest("Server address is missing");
+    if (req.AuthType != "windows-current" && string.IsNullOrWhiteSpace(req.Username)) return Results.BadRequest("User name is missing");
     var c = store.AddConnection(req.Address, req.AuthType ?? "windows-current", req.AuthType == "windows-current" ? null : req.Username,
         req.AuthType == "windows-current" ? null : req.Password, req.SecureCommunication, req.RememberPassword, req.AutoLogin, CurrentUser(ctx));
     return Results.Ok(new { c.Id, c.Address, c.AuthType, UsernameStored = c.UsernameProtected is not null, PasswordStored = c.PasswordProtected is not null });
@@ -202,7 +275,7 @@ app.MapGet("/api/cameras", (string? status, string? mgmt, string? rec, string? q
 });
 
 app.MapGet("/api/cameras.csv", (string? status, string? mgmt, string? rec, string? q) =>
-    Csv("kameraer.csv", "Navn;Status;Modell;IP;MAC;Firmware;Oppløsning;Recording-server;Management-server;Sist sett online",
+    Csv("cameras.csv", "Name;Status;Model;IP;MAC;Firmware;Resolution;Recording server;Management server;Last seen online",
         FilterCameras(status, mgmt, rec, q).Select(c => new object?[] { c.Name, c.Status, c.Model, c.IpAddress, c.MacAddress, c.Firmware,
             c.Resolution, c.RecordingServerName, c.ManagementServerName, c.LastSeenOnline })));
 
@@ -237,7 +310,7 @@ app.MapGet("/api/changes", (string? type, string? kind, string? mgmt, string? q,
 });
 
 app.MapGet("/api/changes.csv", (string? type, string? kind, string? mgmt, string? q) =>
-    Csv("endringer.csv", "Tidspunkt;Type;Enhet;Navn;Recording-server;Management-server;Detalj",
+    Csv("changes.csv", "Time;Type;Unit;Name;Recording server;Management server;Detail",
         FilterChanges(type, kind, mgmt, q).Select(c => new object?[] { c.DetectedAt, c.Type, c.Kind, c.Name, c.RecordingServerName,
             c.ManagementServerName, c.DetailName ?? c.Detail })));
 
@@ -249,11 +322,11 @@ app.MapGet("/api/comments", (string? target) =>
 
 app.MapPost("/api/comments", (NewComment req, HttpContext ctx) =>
     string.IsNullOrWhiteSpace(req.Target) || string.IsNullOrWhiteSpace(req.Text)
-        ? Results.BadRequest("Tom kommentar")
+        ? Results.BadRequest("Comment is empty")
         : Results.Ok(store.AddComment(req.Target, req.Text.Trim(), CurrentUser(ctx))));
 
 app.MapPut("/api/comments/{id}", (string id, NewComment req, HttpContext ctx) =>
-    string.IsNullOrWhiteSpace(req.Text) ? Results.BadRequest("Tom kommentar")
+    string.IsNullOrWhiteSpace(req.Text) ? Results.BadRequest("Comment is empty")
         : store.EditComment(id, req.Text.Trim(), CurrentUser(ctx)) is { } c ? Results.Ok(c) : Results.NotFound());
 
 app.MapDelete("/api/comments/{id}", (string id) => store.DeleteComment(id) ? Results.NoContent() : Results.NotFound());
