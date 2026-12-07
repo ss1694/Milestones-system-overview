@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Milestone Oversikt</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -13,10 +15,14 @@
     <a href="#/" data-nav=""><i>▣</i>Dashboard</a>
     <a href="#/servers" data-nav="servers server"><i>▤</i>Servere</a>
     <a href="#/cameras" data-nav="cameras camera"><i>◉</i>Kameraer</a>
+    <a href="#/last24h" data-nav="last24h"><i>◷</i>Siste 24 timer</a>
     <a href="#/changes" data-nav="changes"><i>≋</i>Endringer</a>
     <a href="#/alerts" data-nav="alerts"><i>⚠</i>Varsler <em id="alert-badge"></em></a>
+    <a href="#/users" data-nav="users" id="nav-users" hidden><i>☰</i>Brukere</a>
   </nav>
-  <div class="foot"><div id="snapshot-info">Laster…</div><div class="demo">DEMODATA</div></div>
+  <div class="foot">
+    <div class="user" id="user-info"></div>
+    <div id="snapshot-info">Laster…</div><div class="demo">DEMODATA</div></div>
 </aside>
 <main id="view"></main>
 

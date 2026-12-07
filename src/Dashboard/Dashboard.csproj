@@ -14,6 +14,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
+  <!-- The local data folder (users, comments, servers, keys) must never be published or packaged. -->
+  <ItemGroup>
+    <Content Remove="data\**" />
+    <None Remove="data\**" />
+    <Compile Remove="data\**" />
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="..\..\demo-data\*.json.gz" LinkBase="demo-data" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

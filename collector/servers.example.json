@@ -1,0 +1,4 @@
+[
+  { "address": "http://mgmt01.yourdomain.local", "name": "MGMT-01" },
+  { "address": "http://mgmt02.yourdomain.local", "name": "MGMT-02" }
+]

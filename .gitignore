@@ -483,5 +483,15 @@ $RECYCLE.BIN/
 # Vim temporary swap files
 *.swp
 
-# Dashboard runtime data (comments, added servers, encryption keys)
+# R session history
+.Rhistory
+
+# Dashboard runtime data (users, comments, added servers, encryption keys). The default DataFolder is
+# src/Dashboard/data; the patterns below also cover a DataFolder set elsewhere (--DataFolder) or under bin/publish.
 src/Dashboard/data/
+**/data/keys/
+**/key-*.xml
+**/users.json
+**/servers.json
+**/removed-servers.json
+**/comments.json

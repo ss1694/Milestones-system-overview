@@ -47,6 +47,7 @@ h1 small { font-size:12px; color:var(--muted); letter-spacing:.1em; text-shadow:
 h2 { font-size:12px; margin:0 0 12px; letter-spacing:.2em; text-transform:uppercase; color:var(--text); display:flex; align-items:center; gap:8px; }
 h2::before { content:""; width:8px; height:8px; background:var(--magenta); box-shadow:0 0 6px var(--magenta); }
 h2 .right { margin-left:auto; font-size:11px; letter-spacing:.1em; color:var(--cyan); }
+h2 .right ~ .right { margin-left:6px; }
 .sub { color:var(--muted); margin:4px 0 0; }
 .crumbs { color:var(--muted); margin-bottom:8px; font-size:12px; letter-spacing:.06em; }
 .crumbs a { color:var(--cyan); } .crumbs a:hover { text-decoration:underline; }
@@ -230,6 +231,21 @@ dialog::backdrop { background:rgba(0,4,8,.75); }
 .error { color:var(--red); margin:0; min-height:1em; }
 .dlg-actions { display:flex; justify-content:flex-end; gap:8px; padding:12px 16px; border-top:1px solid var(--line2); }
 
+/* ---------- login, Førstegangsoppsett, user in sidebar, Brukere */
+[hidden] { display:none !important; }
+body.authpage { align-items:center; justify-content:center; padding:20px; }
+.authbox { width:min(380px, 100%); display:flex; flex-direction:column; gap:12px; padding:24px; }
+.authbox .brand { padding:0 0 8px; }
+.authbox label { display:flex; flex-direction:column; gap:4px; color:var(--muted); font-size:11px; letter-spacing:.1em; text-transform:uppercase; }
+.authbox .note { margin:0; }
+.user { border-top:1px dashed var(--line); padding-top:10px; margin-bottom:10px; }
+.user b { color:var(--text); font-weight:400; display:block; word-break:break-all; }
+.user .role { color:var(--magenta); letter-spacing:.14em; font-size:10px; text-transform:uppercase; }
+.user .btn { margin-top:6px; padding:3px 8px; }
+.userform { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
+.userform label { display:flex; flex-direction:column; gap:4px; color:var(--muted); font-size:10px; letter-spacing:.14em; text-transform:uppercase; }
+.userform .error { flex-basis:100%; }
+
 .toast { position:fixed; right:20px; bottom:20px; background:var(--panel2); border:1px solid var(--cyan); padding:10px 14px; z-index:60; box-shadow:var(--glow); }
 .loading { color:var(--muted); padding:30px 0; letter-spacing:.2em; }
 .loading::after { content:"▌"; animation:pulse 1s infinite; }
@@ -239,7 +255,8 @@ dialog::backdrop { background:rgba(0,4,8,.75); }
   aside { width:auto; height:auto; position:sticky; top:0; z-index:40; flex-direction:row; align-items:center; gap:4px; padding:8px 10px; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line2); }
   .brand { padding:0 10px 0 0; } .brand span { display:none; }
   nav { display:flex; } nav a { padding:6px 8px; font-size:11px; letter-spacing:.06em; } nav a i { display:none; }
-  .foot { display:none; }
+  .foot { margin:0 0 0 auto; padding:0; } .foot > :not(.user), .user b, .user .role { display:none; }
+  .user { border:0; padding:0; margin:0; } .user .btn { margin:0; white-space:nowrap; }
   main { padding:16px; }
   input[type=search] { min-width:0; width:100%; }
   .dlg-body > label { grid-template-columns:1fr; } .checks { padding-left:0; }

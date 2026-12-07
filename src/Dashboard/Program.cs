@@ -1,6 +1,10 @@
 using System.Text;
 using Collector.Core;
 using Dashboard;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -18,9 +22,49 @@ var dp = builder.Services.AddDataProtection()
     .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(dataFolder, "keys")));
 if (OperatingSystem.IsWindows()) dp.ProtectKeysWithDpapi(protectToLocalMachine: true);
 builder.Services.AddSingleton(sp => new LocalStore(dataFolder, sp.GetRequiredService<IDataProtectionProvider>()));
+builder.Services.AddSingleton(new UserStore(dataFolder));
+
+// Local logins with a cookie. The cookie is encrypted with the Data Protection keys above, so it survives restarts.
+// The API answers 401/403 as JSON instead of redirecting; the browser app sends the user to the login page itself.
+static Task JsonStatus(HttpContext ctx, int status, string message)
+{
+    ctx.Response.StatusCode = status;
+    return ctx.Response.WriteAsJsonAsync(new { Error = message });
+}
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(o =>
+{
+    o.Cookie.Name = "MilestoneOverview.Auth";
+    o.Cookie.HttpOnly = true;
+    o.Cookie.SameSite = SameSiteMode.Strict;
+    o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+    o.ExpireTimeSpan = TimeSpan.FromHours(8);
+    o.SlidingExpiration = true;
+    o.LoginPath = "/login.html";
+    o.Events.OnRedirectToLogin = ctx => ctx.Request.Path.StartsWithSegments("/api")
+        ? JsonStatus(ctx.HttpContext, 401, "Ikke innlogget") : Redirect(ctx);
+    o.Events.OnRedirectToAccessDenied = ctx => JsonStatus(ctx.HttpContext, 403, "Du har ikke tilgang (krever Admin)");
+    // A deleted user, a changed role or a reset password ends existing logins at the next request.
+    o.Events.OnValidatePrincipal = async ctx =>
+    {
+        var users = ctx.HttpContext.RequestServices.GetRequiredService<UserStore>();
+        var u = users.Find(ctx.Principal?.Identity?.Name);
+        if (u is null || !ctx.Principal!.IsInRole(u.Role) || ctx.Principal.FindFirst("stamp")?.Value != u.Stamp)
+        {
+            ctx.RejectPrincipal();
+            await ctx.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        }
+    };
+    static Task Redirect(RedirectContext<CookieAuthenticationOptions> ctx) { ctx.Response.Redirect(ctx.RedirectUri); return Task.CompletedTask; }
+});
+builder.Services.AddAuthorization(o =>
+{
+    o.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build();
+    o.AddPolicy(Roles.Admin, p => p.RequireAuthenticatedUser().RequireRole(Roles.Admin));
+});
 
 var app = builder.Build();
 var store = app.Services.GetRequiredService<LocalStore>();
+var users = app.Services.GetRequiredService<UserStore>();
 
 // Until the real Milestone collector exists, snapshots come from files ("fake Milestone").
 var folder = app.Configuration["SnapshotFolder"] ?? "demo-data";
@@ -46,7 +90,9 @@ Inventory Inv()
     }
 }
 
-string CurrentUser(HttpContext ctx) => ctx.User.Identity?.IsAuthenticated == true ? ctx.User.Identity.Name! : Environment.UserName;
+// Every endpoint that records a user requires a login, so there is always a dashboard user here (never the OS account).
+static string CurrentUser(HttpContext ctx) => ctx.User.Identity is { IsAuthenticated: true, Name: { } name }
+    ? name : throw new InvalidOperationException("No logged-in user");
 
 static bool Has(string? value, string? q) => !string.IsNullOrEmpty(value) && value.Contains(q!, StringComparison.OrdinalIgnoreCase);
 
@@ -64,8 +110,99 @@ static IResult Csv(string fileName, string header, IEnumerable<IEnumerable<objec
     return Results.File(Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(csv)).ToArray(), "text/csv", fileName);
 }
 
+// ---------- login gate
+// Without users, everything leads to Førstegangsoppsett. Without a login, only the login page (and setup) with its own
+// files can be reached. Mutating API calls must be JSON, which a cross-site form can't send (with the SameSite=Strict cookie, our CSRF protection).
+string[] publicFiles = ["/login.html", "/setup.html", "/auth.js", "/app.css", "/favicon.ico", "/favicon.svg"];
+app.UseAuthentication();
+app.Use(async (ctx, next) =>
+{
+    var path = ctx.Request.Path;
+    var isApi = path.StartsWithSegments("/api");
+    if (isApi && !HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method)
+        && ctx.Request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) != true)
+    {
+        await JsonStatus(ctx, 415, "Forespørselen må sendes som application/json");
+        return;
+    }
+    if (!users.Any())
+    {
+        if (path.StartsWithSegments("/api/setup") || (publicFiles.Contains(path.Value) && path != "/login.html")) { await next(); return; }
+        if (isApi) await JsonStatus(ctx, 401, "Førstegangsoppsett er ikke fullført");
+        else ctx.Response.Redirect("/setup.html");
+        return;
+    }
+    var loggedIn = ctx.User.Identity?.IsAuthenticated == true;
+    if (path == "/setup.html" || (loggedIn && path == "/login.html")) { ctx.Response.Redirect(loggedIn ? "/" : "/login.html"); return; }
+    if (loggedIn || publicFiles.Contains(path.Value) || path.StartsWithSegments("/api/login") || path.StartsWithSegments("/api/setup")) { await next(); return; }
+    if (isApi) await JsonStatus(ctx, 401, "Ikke innlogget");
+    else ctx.Response.Redirect("/login.html");
+});
 app.UseDefaultFiles();
 app.UseStaticFiles();
+app.UseAuthorization();
+
+// ---------- login, setup, users
+async Task SignIn(HttpContext ctx, AppUser u) =>
+    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(new ClaimsIdentity(
+        [new Claim(ClaimTypes.Name, u.Username), new Claim(ClaimTypes.Role, u.Role), new Claim("stamp", u.Stamp)],
+        CookieAuthenticationDefaults.AuthenticationScheme)));
+
+app.MapPost("/api/setup", async (SetupRequest req, HttpContext ctx) =>
+{
+    if (users.Any()) return Results.Conflict(new { Error = "Førstegangsoppsett er allerede fullført" });
+    if (req.Password != req.Confirm) return Results.BadRequest(new { Error = "Passordene er ikke like" });
+    if (UserStore.Validate(req.Username, req.Password) is { } error) return Results.BadRequest(new { Error = error });
+    var u = users.CreateFirstAdmin(req.Username!, req.Password!);
+    if (u is null) return Results.Conflict(new { Error = "Førstegangsoppsett er allerede fullført" });
+    app.Logger.LogInformation("First admin {User} created in Førstegangsoppsett", u.Username);
+    await SignIn(ctx, u);
+    return Results.Ok(new { u.Username, u.Role });
+}).AllowAnonymous();
+
+app.MapPost("/api/login", async (LoginRequest req, HttpContext ctx) =>
+{
+    var u = users.Verify(req.Username, req.Password);
+    if (u is null)
+    {
+        app.Logger.LogWarning("Failed login for {User}", req.Username);
+        return Results.Json(new { Error = "Feil brukernavn eller passord" }, statusCode: 401);
+    }
+    await SignIn(ctx, u);
+    return Results.Ok(new { u.Username, u.Role });
+}).AllowAnonymous();
+
+app.MapPost("/api/logout", async (HttpContext ctx) =>
+{
+    await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+    return Results.NoContent();
+});
+
+app.MapGet("/api/me", (HttpContext ctx) => Results.Ok(new { Username = CurrentUser(ctx), Role = ctx.User.FindFirstValue(ClaimTypes.Role) }));
+
+var adminOnly = app.MapGroup("/api/users").RequireAuthorization(Roles.Admin);
+adminOnly.MapGet("", () => users.All().OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase).Select(u => new { u.Username, u.Role, u.CreatedAt, u.CreatedBy }));
+
+adminOnly.MapPost("", (NewUser req, HttpContext ctx) =>
+{
+    if (users.Find(req.Username) is not null) return Results.Conflict(new { Error = "Brukernavnet finnes allerede" });
+    var (u, error) = users.Create(req.Username, req.Password, req.Role, CurrentUser(ctx));
+    if (u is null) return Results.BadRequest(new { Error = error });
+    app.Logger.LogInformation("{Admin} created user {User} ({Role})", CurrentUser(ctx), u.Username, u.Role);
+    return Results.Ok(new { u.Username, u.Role, u.CreatedAt, u.CreatedBy });
+});
+
+adminOnly.MapDelete("/{name}", (string name, HttpContext ctx) => users.Delete(name, CurrentUser(ctx)) switch
+{
+    DeleteUserResult.Deleted => Results.NoContent(),
+    DeleteUserResult.Self => Results.BadRequest(new { Error = "Du kan ikke slette deg selv" }),
+    DeleteUserResult.LastAdmin => Results.BadRequest(new { Error = "Kan ikke slette den siste administratoren" }),
+    _ => Results.NotFound(),
+});
+
+adminOnly.MapPut("/{name}/password", (string name, NewPassword req) =>
+    users.Find(name) is null ? Results.NotFound()
+        : users.SetPassword(name, req.Password) is { } error ? Results.BadRequest(new { Error = error }) : Results.NoContent());
 
 // ---------- dashboard
 app.MapGet("/api/dashboard", () =>
@@ -77,12 +214,8 @@ app.MapGet("/api/dashboard", () =>
     return Results.Ok(new
     {
         inv.Latest.TakenAt, inv.SnapshotCount, inv.FirstTakenAt,
-        Management = new { Total = mgmts.Count, Online = mgmts.Count(s => s.Online), Versions = mgmts.Select(s => s.Version).Distinct().OrderByDescending(v => v) },
-        Recording = new
-        {
-            Total = recs.Count, Online = recs.Count(s => s.Health == "online"), Warning = recs.Count(s => s.Health == "warning"),
-            Offline = recs.Count(s => s.Health == "offline"), Versions = recs.Select(s => s.Version).Distinct().OrderByDescending(v => v),
-        },
+        Management = ServerSummary(mgmts),
+        Recording = ServerSummary(recs),
         Cameras = new
         {
             Total = inv.Cameras.Count, Online = inv.Cameras.Count(c => c.Status == "online"),
@@ -95,6 +228,12 @@ app.MapGet("/api/dashboard", () =>
         Changes = inv.Changes.Take(8),
     });
 });
+
+object ServerSummary(List<ServerView> servers)
+{
+    var k = AlertRules.CountHealth(servers.Select(s => s.Health));
+    return new { k.Total, k.Online, k.Warning, k.Offline, Versions = servers.Select(s => s.Version).Distinct().OrderByDescending(v => v) };
+}
 
 // ---------- servers
 IEnumerable<ServerView> AllServers(string kind)
@@ -115,10 +254,10 @@ IEnumerable<ServerView> FilterServers(string? kind, string? status, string? q, s
 
 app.MapGet("/api/servers", (string? kind, string? status, string? q, string? mgmt) =>
 {
-    var all = AllServers(kind ?? "recording").Where(s => string.IsNullOrEmpty(mgmt) || s.ManagementServerId == mgmt).ToList();
+    var k = AlertRules.CountHealth(AllServers(kind ?? "recording").Where(s => string.IsNullOrEmpty(mgmt) || s.ManagementServerId == mgmt).Select(s => s.Health));
     return Results.Ok(new
     {
-        Counts = new { All = all.Count, Online = all.Count(s => s.Health == "online"), Warning = all.Count(s => s.Health == "warning"), Offline = all.Count(s => s.Health == "offline") },
+        Counts = new { All = k.Total, k.Online, k.Warning, k.Offline },
         Items = FilterServers(kind, status, q, mgmt),
     });
 });
@@ -157,7 +296,7 @@ app.MapDelete("/api/servers/{id}", (string id) =>
     if (!Inv().Servers.Any(s => s.Id == id && s.Kind == "management")) return Results.NotFound();
     store.SetRemoved(id, true);
     return Results.NoContent();
-});
+}).RequireAuthorization(Roles.Admin);
 
 app.MapGet("/api/servers/removed", () =>
 {
@@ -167,7 +306,7 @@ app.MapGet("/api/servers/removed", () =>
     var names = newest is null ? [] : FileSnapshotSource.Load(newest).ManagementServers.ToDictionary(m => m.Id, m => m.Name);
     return removed.Select(id => new { Id = id, Name = names.GetValueOrDefault(id, id) }).ToList();
 });
-app.MapPost("/api/servers/{id}/restore", (string id) => { store.SetRemoved(id, false); return Results.NoContent(); });
+app.MapPost("/api/servers/{id}/restore", (string id) => { store.SetRemoved(id, false); return Results.NoContent(); }).RequireAuthorization(Roles.Admin);
 
 app.MapPost("/api/servers", (NewServer req, HttpContext ctx) =>
 {
@@ -175,8 +314,8 @@ app.MapPost("/api/servers", (NewServer req, HttpContext ctx) =>
     if (req.AuthType != "windows-current" && string.IsNullOrWhiteSpace(req.Username)) return Results.BadRequest("Brukernavn mangler");
     var c = store.AddConnection(req.Address, req.AuthType ?? "windows-current", req.AuthType == "windows-current" ? null : req.Username,
         req.AuthType == "windows-current" ? null : req.Password, req.SecureCommunication, req.RememberPassword, req.AutoLogin, CurrentUser(ctx));
-    return Results.Ok(new { c.Id, c.Address, c.AuthType, UsernameStored = c.UsernameProtected is not null, PasswordStored = c.PasswordProtected is not null });
-});
+    return Results.Ok(new { c.Id, c.Address, c.AuthType, c.AddedBy, UsernameStored = c.UsernameProtected is not null, PasswordStored = c.PasswordProtected is not null });
+}).RequireAuthorization(Roles.Admin);
 
 // ---------- cameras
 IEnumerable<CameraView> FilterCameras(string? status, string? mgmt, string? rec, string? q) =>
@@ -243,6 +382,50 @@ app.MapGet("/api/changes.csv", (string? type, string? kind, string? mgmt, string
 
 app.MapGet("/api/alerts", (string? severity) => Inv().Alerts.Where(a => string.IsNullOrEmpty(severity) || a.Severity == severity));
 
+// ---------- last 24 hours (døgnrapport)
+DayReport Last24h()
+{
+    var inv = Inv();
+    var end = inv.Latest.TakenAt;
+    var changes = DailyReport.InWindow(inv.Changes, c => c.DetectedAt, end);
+    var names = inv.Servers.Where(s => s.Kind == "management").ToDictionary(s => s.Id, s => s.Name);
+    foreach (var c in changes) names.TryAdd(c.ManagementServerId, c.ManagementServerName ?? c.ManagementServerId);
+    foreach (var a in inv.Alerts) names.TryAdd(a.ManagementServerId, a.ManagementServerName ?? a.ManagementServerId);
+    var servers = DailyReport.PerManagementServer(names.Keys, changes.Select(c => (c.ManagementServerId, c.Type)), inv.Alerts.Select(a => a.ManagementServerId))
+        .Select(s => new DayServer(s.ManagementServerId, names[s.ManagementServerId], s.Changes, s.TotalChanges, s.ActiveAlerts)).ToList();
+    return new DayReport(DailyReport.WindowStart(end), end, DailyReport.CountByType(changes.Select(c => c.Type)), servers, inv.Alerts, changes);
+}
+
+app.MapGet("/api/last24h", () => Results.Ok(Last24h()));
+
+var typeNames = new Dictionary<ChangeType, string>
+{
+    [ChangeType.Added] = "Lagt til", [ChangeType.Removed] = "Fjernet", [ChangeType.WentOffline] = "Gikk offline", [ChangeType.BackOnline] = "Tilbake online",
+    [ChangeType.PossibleReplacement] = "Mulig byttet ut", [ChangeType.Moved] = "Flyttet", [ChangeType.FirmwareChanged] = "Ny firmware",
+};
+var kindNames = new Dictionary<ItemKind, string> { [ItemKind.Camera] = "Kamera", [ItemKind.RecordingServer] = "Recording-server", [ItemKind.ManagementServer] = "Management-server" };
+var severityNames = new Dictionary<string, string> { ["critical"] = "Kritisk", ["warning"] = "Advarsel" };
+
+// One table with a "Seksjon" column so Excel opens it as is: summary per management server, then the changes, then the active alerts.
+app.MapGet("/api/last24h.csv", () =>
+{
+    var r = Last24h();
+    var types = Enum.GetValues<ChangeType>();
+    var blanks = new object?[types.Length + 2];
+    object?[] Summary(string name, Dictionary<ChangeType, int> counts, int total, int alerts) =>
+        [ "Oppsummering", r.To, name, null, null, null, null, null, null, .. types.Select(t => (object?)counts[t]), total, alerts ];
+    var rows = new List<object?[]>();
+    rows.AddRange(r.Servers.Select(s => Summary(s.Name, s.Changes, s.TotalChanges, s.ActiveAlerts)));
+    rows.Add(Summary("Alle management-servere", r.ByType, r.Changes.Count, r.Alerts.Count));
+    rows.AddRange(r.Changes.Select(c => (object?[])[ "Endring", c.DetectedAt, c.ManagementServerName, c.RecordingServerName, kindNames[c.Kind], c.Name,
+        typeNames[c.Type], c.Type == ChangeType.PossibleReplacement ? $"Kan ha erstattet {c.ReplacedId}" : c.DetailName ?? c.Detail, null, .. blanks ]));
+    rows.AddRange(r.Alerts.Select(a => (object?[])[ "Varsel", a.Since, a.ManagementServerName, a.Kind == ItemKind.RecordingServer ? a.Name : null,
+        kindNames[a.Kind], a.Name, null, a.Message, severityNames.GetValueOrDefault(a.Severity, a.Severity), .. blanks ]));
+    return Csv($"dognrapport-{r.To:yyyy-MM-dd}.csv",
+        "Seksjon;Tidspunkt;Management-server;Recording-server;Enhet;Navn;Type;Detalj;Alvorlighet;" + string.Join(';', types.Select(t => typeNames[t])) + ";Endringer totalt;Aktive varsler",
+        rows);
+});
+
 // ---------- comments (with edit history)
 app.MapGet("/api/comments", (string? target) =>
     store.Comments().Where(c => string.IsNullOrEmpty(target) || c.Target == target || c.Target.StartsWith(target + ":")));
@@ -260,5 +443,13 @@ app.MapDelete("/api/comments/{id}", (string id) => store.DeleteComment(id) ? Res
 
 app.Run();
 
+public partial class Program { } // for WebApplicationFactory<Program> in Dashboard.Tests
+
+record SetupRequest(string? Username, string? Password, string? Confirm);
+record LoginRequest(string? Username, string? Password);
+record NewUser(string? Username, string? Password, string? Role);
+record NewPassword(string? Password);
 record NewComment(string? Target, string? Text);
+record DayServer(string Id, string Name, Dictionary<ChangeType, int> Changes, int TotalChanges, int ActiveAlerts);
+record DayReport(DateTimeOffset From, DateTimeOffset To, Dictionary<ChangeType, int> ByType, List<DayServer> Servers, List<AlertView> Alerts, List<ChangeView> Changes);
 record NewServer(string? Address, string? AuthType, string? Username, string? Password, bool SecureCommunication, bool RememberPassword, bool AutoLogin);

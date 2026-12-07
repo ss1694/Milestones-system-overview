@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="nb">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logg inn · Milestone Oversikt</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="authpage">
+<form class="panel authbox" id="auth-form" data-mode="login">
+  <div class="brand"><b>MILESTONE</b><span>// MILJØOVERSIKT</span></div>
+  <h2>Logg inn</h2>
+  <label>Brukernavn<input name="username" autocomplete="username" required autofocus></label>
+  <label>Passord<input name="password" type="password" autocomplete="current-password" required></label>
+  <p class="error" id="auth-error"></p>
+  <button class="btn primary">Logg inn</button>
+</form>
+<script src="auth.js"></script>
+</body>
+</html>

@@ -6,6 +6,9 @@
 //   #/camera/{id}
 //   #/changes?type&kind&mgmt&q&page
 //   #/alerts?severity
+//   #/last24h              siste 24 timer (døgnrapport)
+//   #/users                brukere (admin only)
+// Not logged in: the server sends the browser to /login.html (or /setup.html when there are no users yet).
 
 const view = document.getElementById('view');
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -20,10 +23,20 @@ function uptime(sec) {
   return d ? `${d}d ${h}t ${m}m` : `${h}t ${m}m`;
 }
 
+/** Thrown on 403. Already shown to the user as a toast. */
+class NoAccess extends Error {}
+
 async function api(url, opts) {
   const r = await fetch(url, opts);
+  if (r.status === 401) { location.href = '/login.html'; return new Promise(() => {}); } // logged out or session expired
+  if (r.status === 403) { toast('Du har ikke tilgang (krever Admin)'); throw new NoAccess('Du har ikke tilgang (krever Admin)'); }
   if (r.status === 404) return null;
-  if (!r.ok) throw new Error(await r.text() || r.statusText);
+  if (!r.ok) {
+    const text = await r.text();
+    let msg = text;
+    try { msg = JSON.parse(text).error || text; } catch { /* plain text */ }
+    throw new Error(msg || r.statusText);
+  }
   return r.status === 204 ? true : r.json();
 }
 const send = (method, url, body) => api(url, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
@@ -32,6 +45,18 @@ function toast(msg) {
   const el = Object.assign(document.createElement('div'), { className: 'toast', textContent: msg });
   document.body.append(el);
   setTimeout(() => el.remove(), 2600);
+}
+window.addEventListener('unhandledrejection', e => { if (!(e.reason instanceof NoAccess)) toast(e.reason?.message || 'Noe gikk galt'); });
+
+// ---------- logged-in user (the server checks the role on every call; this only hides what a Viewer can't use)
+let me = { username: '', role: '' };
+const isAdmin = () => me.role === 'Admin';
+const ROLE = { Admin: 'Admin', Viewer: 'Leser' };
+async function loadMe() {
+  me = await api('/api/me');
+  document.getElementById('user-info').innerHTML = `<b>${esc(me.username)}</b><span class="role">${esc(ROLE[me.role] || me.role)}</span>
+    <div><button class="btn" data-act="logout">Logg ut</button></div>`;
+  document.getElementById('nav-users').hidden = !isAdmin();
 }
 
 // ---------- routing
@@ -62,12 +87,13 @@ async function render() {
   const caret = document.activeElement?.selectionStart;
   if (!view.innerHTML) view.innerHTML = '<div class="loading">LASTER</div>';
   try {
-    const pages = { '': dashboard, servers, server, cameras, camera, changes, alerts };
+    const pages = { '': dashboard, servers, server, cameras, camera, changes, alerts, last24h, users };
     const html = await (pages[page] || notFound)(id, params);
     if (token !== renderToken) return;
     view.innerHTML = html;
   } catch (e) {
-    view.innerHTML = `<div class="panel"><h2>Feil</h2><p>${esc(e.message)}</p></div>`;
+    if (token !== renderToken) return;
+    view.innerHTML = `<div class="panel"><h2>${e instanceof NoAccess ? 'Ingen tilgang' : 'Feil'}</h2><p>${esc(e.message)}</p></div>`;
   }
   if (focused) {
     const el = document.getElementById(focused);
@@ -210,6 +236,13 @@ document.addEventListener('click', async e => {
         render();
         return;
       case 'refresh': render(); toast('Oppdatert'); return;
+      case 'logout': await send('POST', '/api/logout'); location.href = '/login.html'; return;
+      case 'del-user':
+        if (!confirm(`Slette brukeren ${act.dataset.name}?`)) return;
+        await send('DELETE', `/api/users/${enc(act.dataset.name)}`);
+        toast(`${act.dataset.name} er slettet`);
+        render();
+        return;
     }
   }
   const set = e.target.closest('[data-set]');
@@ -260,11 +293,12 @@ async function dashboard() {
   return `
   <div class="head"><div class="grow"><h1>Miljøoversikt</h1>
     <p class="sub">Siste innsamling ${dt(d.takenAt)} · ${d.snapshotCount} innsamlinger siden ${dt(d.firstTakenAt)}</p></div>
+    <a class="btn primary" href="${link('last24h')}">◷ Siste 24 timer</a>
     <button class="btn" data-act="refresh">⟳ Oppdater</button></div>
 
   <div class="tiles">
     <a class="tile" href="${link('servers', { tab: 'management' })}"><div class="label">Management-servere</div>
-      <div class="big">${num(d.management.total)}</div><div class="note">${num(d.management.online)} online</div>
+      <div class="big">${num(d.management.total)}</div><div class="note">${num(d.management.online)} online · ${num(d.management.warning)} advarsel · ${num(d.management.offline)} offline</div>
       <div class="ver">${d.management.versions.map(v => 'v' + esc(v)).join(' · ')}</div></a>
     <a class="tile" href="${link('servers', { tab: 'recording' })}"><div class="label">Recording-servere</div>
       <div class="big">${num(r.total)}</div><div class="note">${num(r.online)} online · ${num(r.warning)} advarsel · ${num(r.offline)} offline</div>
@@ -296,7 +330,7 @@ async function dashboard() {
 
   <div class="grid2">
     <div class="panel"><h2>Siste varsler <a class="right" href="${link('alerts')}">Se alle ›</a></h2>${alertFeed(d.alerts)}</div>
-    <div class="panel"><h2>Siste endringer i miljøet <a class="right" href="${link('changes')}">Se alle ›</a></h2>
+    <div class="panel"><h2>Siste endringer i miljøet <a class="right" href="${link('last24h')}">Siste 24 timer ›</a><a class="right" href="${link('changes')}">Se alle ›</a></h2>
       <ul class="feed">${d.changes.map(ch => `<li><a href="${unitLink(ch.kind, ch.id)}">
         <span class="dot ${ch.type === 'WentOffline' ? 'offline' : ch.type === 'Removed' ? 'removed' : ch.type === 'PossibleReplacement' ? 'warning' : 'online'}" style="margin-top:5px"></span>
         <div class="what"><div class="t">${changeTitle(ch)}</div><div class="meta">${appliesTo(ch)}</div></div>
@@ -335,7 +369,7 @@ async function servers(_, p) {
   return `
   <div class="crumbs"><a href="${link('servers', { tab: 'management' })}">Management-servere</a>${mgmt ? ` / ${esc(mgmtName)} / Recording-servere` : ''}</div>
   <div class="head"><div class="grow"><h1>Servere</h1></div>
-    ${tab === 'management' ? '<button class="btn primary" data-act="add-server">+ Legg til server</button>' : ''}
+    ${tab === 'management' && isAdmin() ? '<button class="btn primary" data-act="add-server">+ Legg til server</button>' : ''}
     <a class="btn" href="/api/servers.csv?${qs}">⇩ Eksporter CSV</a>
     <button class="btn" data-act="refresh">⟳ Oppdater</button></div>
 
@@ -353,15 +387,17 @@ async function servers(_, p) {
   <div class="cards">${data.items.map(s => tab === 'management' ? mgmtCard(s) : recCard(s)).join('') || '<div class="empty">Listen er tom</div>'}</div>
   ${removed.length ? `<div class="panel" style="margin-top:20px"><h2>Fjernede management-servere</h2>
     <p class="note">Disse er skjult fra oversikten sammen med alt under dem.</p>
-    <div class="minis">${removed.map(r => `<span class="mini">${dot('removed')}${esc(r.name)}<button class="btn" style="margin-left:10px;padding:2px 8px" data-act="restore-server" data-id="${r.id}">Gjenopprett</button></span>`).join('')}</div></div>` : ''}`;
+    <div class="minis">${removed.map(r => `<span class="mini">${dot('removed')}${esc(r.name)}${isAdmin() ? `<button class="btn" style="margin-left:10px;padding:2px 8px" data-act="restore-server" data-id="${r.id}">Gjenopprett</button>` : ''}</span>`).join('')}</div></div>` : ''}`;
 }
+
+const removeButton = (id, name) => isAdmin() ? `<button class="btn danger" data-act="remove-server" data-id="${esc(id)}" data-name="${esc(name)}">Fjern server</button>` : '';
 
 function mgmtCard(s) {
   if (s.pending) return `<div class="card pending">
     <div class="top">${dot('pending')}<span class="name">${esc(s.address)}</span>${pill('pending')}</div>
     <div class="note">Lagt til. Venter på første innsamling, så her vises ingen data ennå.</div>
     <div class="actions"><span class="note">Pålogging lagret kryptert</span>
-      <button class="btn danger" data-act="remove-server" data-id="${s.id}" data-name="${esc(s.address)}">Fjern server</button></div></div>`;
+      ${removeButton(s.id, s.address)}</div></div>`;
   return `<div class="card link" data-href="#/server/${enc(s.id)}">
     <div class="top">${dot(s.health)}<span class="name">${esc(s.name)}</span>${pill(s.health)}</div>
     ${gauges(s)}
@@ -369,7 +405,7 @@ function mgmtCard(s) {
     <div class="actions"><a href="${link('servers', { tab: 'recording', mgmt: s.id })}">${num(s.recordingServers)} recording-servere ›</a>
       <a href="${link('cameras', { mgmt: s.id })}">${num(s.cameras)} kameraer ›</a></div>
     <div class="actions"><span class="note">${esc(s.hostName || '')}</span>
-      <button class="btn danger" data-act="remove-server" data-id="${s.id}" data-name="${esc(s.name)}">Fjern server</button></div></div>`;
+      ${removeButton(s.id, s.name)}</div></div>`;
 }
 
 function recCard(s) {
@@ -398,7 +434,7 @@ async function server(id) {
   <div class="head"><div class="grow"><h1>${esc(s.name)} <small>${isMgmt ? 'Management-server' : 'Recording-server'}</small></h1>
     <p class="sub">${pill(s.health)} ${!s.online && s.lastSeenOnline ? `&nbsp;Sist sett online ${dt(s.lastSeenOnline)}` : ''}</p></div>
     <button class="btn" data-act="refresh">⟳ Oppdater</button>
-    ${isMgmt ? `<button class="btn danger" data-act="remove-server" data-id="${s.id}" data-name="${esc(s.name)}">Fjern server</button>` : ''}</div>
+    ${isMgmt ? removeButton(s.id, s.name) : ''}</div>
 
   <div class="detailgrid">
     <div class="panel"><h2>Ressursbruk</h2>${gauges(s, 96)}</div>
@@ -552,7 +588,88 @@ async function alerts(_, p) {
   <div class="panel">${alertFeed(list)}</div>`;
 }
 
+// ---------- SISTE 24 TIMER
+const TYPE_LABEL = {
+  Added: 'Lagt til', Removed: 'Fjernet', WentOffline: 'Gikk offline', BackOnline: 'Tilbake online',
+  PossibleReplacement: 'Mulig byttet ut', Moved: 'Flyttet', FirmwareChanged: 'Ny firmware',
+};
+async function last24h() {
+  const [d] = await Promise.all([api('/api/last24h'), loadComments()]);
+  const types = Object.keys(TYPE_LABEL);
+  return `
+  <div class="head"><div class="grow"><h1>Siste 24 timer</h1>
+    <p class="sub">Fra ${dt(d.from)} til ${dt(d.to)} (siste innsamling) · ${num(d.changes.length)} endringer · ${num(d.alerts.length)} aktive varsler</p></div>
+    <a class="btn" href="/api/last24h.csv">⇩ Eksporter døgnrapport (CSV)</a><button class="btn" data-act="refresh">⟳ Oppdater</button></div>
+
+  <div class="tiles">
+    ${types.map(t => `<div class="tile"><div class="label">${TYPE_LABEL[t]}</div>
+      <div class="big ${t === 'WentOffline' && d.byType[t] ? 'bad' : ''}">${num(d.byType[t])}</div></div>`).join('')}
+    <a class="tile" href="${link('alerts')}"><div class="label">Aktive varsler</div>
+      <div class="big ${d.alerts.length ? 'bad' : ''}">${num(d.alerts.length)}</div></a>
+  </div>
+
+  <div class="panel"><h2>Per management-server</h2>
+    <div class="tablewrap"><table><thead><tr><th>Management-server</th>${types.map(t => `<th>${TYPE_LABEL[t]}</th>`).join('')}<th>Endringer totalt</th><th>Aktive varsler</th></tr></thead><tbody>
+      ${d.servers.map(s => `<tr class="link" data-href="#/server/${enc(s.id)}"><td>${esc(s.name)}</td>${types.map(t => `<td>${s.changes[t] ? num(s.changes[t]) : '<span class="note">0</span>'}</td>`).join('')}
+        <td><b>${num(s.totalChanges)}</b></td><td style="${s.activeAlerts ? 'color:var(--red)' : ''}">${num(s.activeAlerts)}</td></tr>`).join('')}
+    </tbody></table></div></div>
+
+  <div class="grid2">
+    <div class="panel"><h2>Aktive varsler <a class="right" href="${link('alerts')}">Se alle ›</a></h2>${alertFeed(d.alerts)}</div>
+    <div class="panel"><h2>Endringer <a class="right" href="${link('changes')}">Hele historikken ›</a></h2>${changeEntries(d.changes, { compact: true })}</div>
+  </div>`;
+}
+
+// ---------- BRUKERE (admin)
+async function users() {
+  if (!isAdmin()) return '<div class="panel"><h2>Ingen tilgang</h2><p>Du har ikke tilgang (krever Admin)</p></div>';
+  const list = await api('/api/users');
+  const opts = list.map(u => `<option>${esc(u.username)}</option>`).join('');
+  return `
+  <div class="head"><div class="grow"><h1>Brukere</h1><p class="sub">Admin kan legge til og fjerne servere og administrere brukere. Leser kan se alt og skrive kommentarer.</p></div></div>
+  <div class="panel"><div class="tablewrap"><table><thead><tr><th>Brukernavn</th><th>Rolle</th><th>Opprettet</th><th>Opprettet av</th><th></th></tr></thead><tbody>
+    ${list.map(u => `<tr><td>${esc(u.username)}${u.username === me.username ? ' <span class="note">(deg)</span>' : ''}</td><td>${esc(ROLE[u.role] || u.role)}</td>
+      <td>${dt(u.createdAt)}</td><td>${esc(u.createdBy || 'Førstegangsoppsett')}</td>
+      <td>${u.username === me.username ? '' : `<button class="btn danger" style="padding:2px 8px" data-act="del-user" data-name="${esc(u.username)}">Slett</button>`}</td></tr>`).join('')}
+  </tbody></table></div></div>
+  <div class="grid2">
+    <div class="panel"><h2>Ny bruker</h2>
+      <form class="userform" id="user-form" autocomplete="off">
+        <label>Brukernavn<input name="username" required></label>
+        <label>Passord (minst 10 tegn)<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <label>Rolle<select name="role"><option value="Viewer">Leser</option><option value="Admin">Admin</option></select></label>
+        <button class="btn primary">Opprett bruker</button>
+        <p class="error"></p>
+      </form></div>
+    <div class="panel"><h2>Nytt passord</h2>
+      <form class="userform" id="password-form" autocomplete="off">
+        <label>Bruker<select name="username">${opts}</select></label>
+        <label>Nytt passord (minst 10 tegn)<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <button class="btn primary">Sett passord</button>
+        <p class="error"></p>
+      </form>
+      <p class="note">Brukeren logges ut overalt og må logge inn med det nye passordet.</p></div>
+  </div>`;
+}
+
+document.addEventListener('submit', async e => {
+  const f = e.target;
+  if (f.id !== 'user-form' && f.id !== 'password-form') return;
+  e.preventDefault();
+  const error = f.querySelector('.error');
+  error.textContent = '';
+  try {
+    if (f.id === 'user-form') {
+      await send('POST', '/api/users', { username: f.username.value.trim(), password: f.password.value, role: f.role.value });
+      toast(`${f.username.value.trim()} er opprettet`);
+    } else {
+      await send('PUT', `/api/users/${enc(f.username.value)}/password`, { password: f.password.value });
+      toast(`Nytt passord er satt for ${f.username.value}`);
+    }
+    render();
+  } catch (err) { if (!(err instanceof NoAccess)) error.textContent = err.message; }
+});
+
 async function notFound() { return '<div class="panel"><h2>Siden finnes ikke</h2><a class="back" href="#/">‹ Til dashboard</a></div>'; }
 
-setFooter();
-render();
+loadMe().then(() => { setFooter(); render(); });

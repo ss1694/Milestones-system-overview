@@ -1,5 +1,8 @@
 namespace Collector.Core;
 
+/// <summary>Server counts per traffic-light health, shared by the dashboard and the server list.</summary>
+public record HealthCounts(int Total, int Online, int Warning, int Offline);
+
 /// <summary>An active problem in the latest snapshot.</summary>
 /// <param name="Key">Stable key for the same problem across snapshots, used to work out "since when".</param>
 public record Alert(
@@ -36,6 +39,13 @@ public static class AlertRules
     /// <summary>"online", "warning" or "offline": the traffic light for one server.</summary>
     public static string ServerHealth(bool online, double? cpu, double? ram, double? disk) =>
         !online ? "offline" : new[] { cpu, ram, disk }.Any(v => v >= WarningAt) ? "warning" : "online";
+
+    /// <summary>Counts servers per <see cref="ServerHealth"/> value. Total includes servers with any other health (e.g. "pending").</summary>
+    public static HealthCounts CountHealth(IEnumerable<string> healths)
+    {
+        var list = healths.ToList();
+        return new(list.Count, list.Count(h => h == "online"), list.Count(h => h == "warning"), list.Count(h => h == "offline"));
+    }
 
     static IEnumerable<Alert> ForServer(ItemKind kind, string id, string name, string mgmtId, string? recId,
         bool online, double? cpu, double? ram, double? disk)

@@ -47,4 +47,18 @@ public class AlertRulesTests
     [InlineData(true, 88, "warning")]
     public void Server_health_traffic_light(bool online, double cpu, string expected) =>
         Assert.Equal(expected, AlertRules.ServerHealth(online, cpu, null, null));
+
+    [Fact]
+    public void Health_counts_use_traffic_light_not_online_flag()
+    {
+        // Six servers reachable, one of them with high CPU: 5 online + 1 warning, not "6 online".
+        var healths = Enumerable.Repeat(AlertRules.ServerHealth(true, 20, 30, 40), 5)
+            .Append(AlertRules.ServerHealth(true, 95, 30, 40))
+            .Append("pending");
+        Assert.Equal(new HealthCounts(7, 5, 1, 0), AlertRules.CountHealth(healths));
+    }
+
+    [Fact]
+    public void Health_counts_of_empty_list_are_zero() =>
+        Assert.Equal(new HealthCounts(0, 0, 0, 0), AlertRules.CountHealth([]));
 }
