@@ -58,6 +58,6 @@ public static class AlertRules
         foreach (var (metric, value) in new[] { ("CPU", cpu), ("RAM", ram), ("Disk", disk) })
             if (value >= WarningAt)
                 yield return new Alert($"{id}|{metric}", value >= CriticalAt ? "critical" : "warning", kind, id, name,
-                    mgmtId, recId, $"Høy {metric}-bruk: {value:0}%", metric, value);
+                    mgmtId, recId, $"High {metric} usage: {value:0}%", metric, value);
     }
 }

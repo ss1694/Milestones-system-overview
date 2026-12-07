@@ -41,9 +41,9 @@ public class UserStoreTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ola", "123456789", "minst 10 tegn")]
-    [InlineData("", "langt-passord-1", "Brukernavnet")]
-    [InlineData("o la", "langt-passord-1", "Brukernavnet")]
+    [InlineData("ola", "123456789", "at least 10 characters")]
+    [InlineData("", "langt-passord-1", "The user name")]
+    [InlineData("o la", "langt-passord-1", "The user name")]
     public void Rejects_bad_usernames_and_short_passwords(string username, string password, string expected)
     {
         var (u, error) = store.Create(username, password, Roles.Viewer, "admin");

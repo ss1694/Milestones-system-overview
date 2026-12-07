@@ -1,4 +1,4 @@
-// Login and Førstegangsoppsett (login.html, setup.html). Reachable without login, so it only talks to /api/login and /api/setup.
+// Login and first-time setup (login.html, setup.html). Reachable without login, so it only talks to /api/login and /api/setup.
 const form = document.getElementById('auth-form');
 const error = document.getElementById('auth-error');
 form.addEventListener('submit', async e => {
@@ -7,7 +7,7 @@ form.addEventListener('submit', async e => {
   const body = { username: form.username.value.trim(), password: form.password.value };
   if (setup) {
     body.confirm = form.confirm.value;
-    if (body.password !== body.confirm) { error.textContent = 'Passordene er ikke like'; return; }
+    if (body.password !== body.confirm) { error.textContent = 'The passwords do not match'; return; }
   }
   error.textContent = '';
   form.querySelector('button').disabled = true;

@@ -1,23 +1,26 @@
 <!doctype html>
-<html lang="nb">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Førstegangsoppsett · Milestone Oversikt</title>
+<title>First-time setup · Milestone Overview</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+<script>/* set the theme before first paint */
+  (() => { const p = localStorage.getItem('theme') || 'dark';
+    document.documentElement.dataset.theme = p === 'light' || (p === 'system' && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; })();</script>
 <link rel="stylesheet" href="app.css">
 </head>
 <body class="authpage">
 <form class="panel authbox" id="auth-form" data-mode="setup">
-  <div class="brand"><b>MILESTONE</b><span>// MILJØOVERSIKT</span></div>
-  <h2>Førstegangsoppsett</h2>
-  <p class="note">Det finnes ingen brukere ennå. Velg brukernavn og passord for administratoren. Administratoren kan senere opprette flere brukere under Brukere.</p>
-  <label>Brukernavn<input name="username" autocomplete="username" required autofocus></label>
-  <label>Passord (minst 10 tegn)<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
-  <label>Gjenta passord<input name="confirm" type="password" autocomplete="new-password" minlength="10" required></label>
+  <div class="brand"><b>MILESTONE</b><span>// ENVIRONMENT OVERVIEW</span></div>
+  <h2>First-time setup</h2>
+  <p class="note">There are no users yet. Choose a user name and password for the administrator. The administrator can create more users later under Users.</p>
+  <label>User name<input name="username" autocomplete="username" required autofocus></label>
+  <label>Password (at least 10 characters)<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+  <label>Repeat password<input name="confirm" type="password" autocomplete="new-password" minlength="10" required></label>
   <p class="error" id="auth-error"></p>
-  <button class="btn primary">Opprett administrator</button>
+  <button class="btn primary">Create administrator</button>
 </form>
 <script src="auth.js"></script>
 </body>

@@ -22,10 +22,10 @@ The package contains **no user accounts, passwords or encryption keys.** These a
 - It runs **fully offline**. It makes no internet connections.
 - The screens are in Norwegian.
 - **Out of the box it shows demo data.** The dashboard program itself does not talk to Milestone. Real data comes from the included collector script (section 10), which reads Milestone with the MilestonePSTools PowerShell module and drops snapshot files in a folder the dashboard reads. **The collector has not yet been tested against a real Milestone system** – please run it by hand first.
-- The **Legg til server** (add server) form in the dashboard only saves an address and login (encrypted) for later; it does **not** connect. Use `collector\servers.json` for the collector instead.
+- The **Add server** form in the dashboard only saves an address and login (encrypted) for later; it does **not** connect. Use `collector\servers.json` for the collector instead.
 - CPU/RAM/disk, uptime and Windows version are demo values; the collector does not read them yet, so with real data those fields are empty.
 - By design it **never changes anything in Milestone**. The collector script only reads.
-- Logins are the dashboard's own local users (Admin / Leser). Active Directory / Windows login to the dashboard is not built.
+- Logins are the dashboard's own local users (Admin / Viewer). Active Directory / Windows login to the dashboard is not built.
 - There is no database yet. History comes from snapshot files (see section 9).
 
 ## 3. Requirements
@@ -88,13 +88,13 @@ Then browse from a PC on the network to `http://<server-name-or-ip>:5080`.
 
 There is **no built-in user and no default password.**
 
-1. Open the dashboard. The first time it shows **Førstegangsoppsett** (first-time setup).
+1. Open the dashboard. The first time it shows **First-time setup**.
 2. Choose an admin username and a password of **at least 10 characters**, type it twice, click **Opprett administrator**. You are now logged in as Admin. The setup page is then closed for good.
-3. To add more people: left menu **Brukere** (Admins only) → **Ny bruker** → username, password (10+ characters), role **Admin** or **Leser** (viewer) → **Opprett bruker**.
+3. To add more people: left menu **Users** (Admins only) → **New user** → user name, password (10+ characters), role **Admin** or **Viewer** → **Create user**.
 
 Roles:
 - **Admin**: everything, plus adding/removing servers and managing users.
-- **Leser** (viewer): sees all screens and exports, can write comments; cannot change servers or users.
+- **Viewer**: sees all screens and exports, can write comments; cannot change servers or users.
 
 Logins expire after 8 hours without use. Passwords are stored only as salted hashes (ASP.NET Core Identity), never in plain text and never logged.
 
@@ -106,11 +106,12 @@ Everything the dashboard stores is in `C:\MilestoneDashboard\data\` (change with
 |---|---|
 | `users.json` | Dashboard users and password hashes. |
 | `comments.json` | Comments and their edit history. |
-| `servers.json` | Servers added with "Legg til server" (login details encrypted). |
+| `servers.json` | Servers added with "Add server" (login details encrypted). |
 | `removed-servers.json` | Servers an admin has hidden. |
+| `settings.json` | Collection interval and screen refresh (Settings page). |
 | `keys\` | Encryption keys. On Windows they are protected with DPAPI (machine key), so a copied data folder can't be decrypted on another machine. |
 
-- **Forgotten admin password / start over with users:** stop the service, delete `data\users.json`, start it again → Førstegangsoppsett appears. Comments and servers are kept.
+- **Forgotten admin password / start over with users:** stop the service, delete `data\users.json`, start it again → First-time setup appears. Comments and servers are kept.
 - **Full reset:** stop the service, delete the whole `data` folder, start again.
 - Don't delete `data\keys` on its own: everyone gets logged out and saved server logins can no longer be decrypted.
 - **Backup:** copy the `data` folder while the service is stopped. Because of DPAPI, encrypted server logins in it only work on the same server.
@@ -256,33 +257,39 @@ In `C:\MilestoneDashboard\appsettings.json` change:
 
 (double backslashes in JSON), then restart the service: `Restart-Service MilestoneDashboard`. The demo data is no longer shown. The service account running the dashboard (LocalSystem by default) needs read access to that folder.
 
-The dashboard checks the snapshot folder on every page/API request and rebuilds its view when files are added, changed or removed, so **new snapshots appear without a restart** – the next time a page loads or you click **⟳ Oppdater**. Pages don't refresh by themselves.
+New snapshots are picked up within a couple of seconds, and open pages redraw by themselves (Settings → *Check for new data every … seconds*, default 30).
 
-### Step 6: Schedule it
+### Step 6: Let the dashboard run the collector (no scheduled task)
 
-In an elevated PowerShell (hourly; change `-Minutes 60` if your test run showed it's fast enough and you keep fewer days):
+Since the 7 Dec 2026 update the dashboard runs the collector itself, on the interval set under **Settings → Collect new data every … minutes** (default 5, 0 = off). An Admin can also press **⟳ Collect now**. A run that is still going is never started twice, and a run that takes longer than `Collector:TimeoutMinutes` (default 30) is stopped.
 
-```powershell
-$script = 'C:\MilestoneDashboard\collector\Export-MilestoneSnapshot.ps1'
-$taskArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" -ConfigPath `"C:\MilestoneDashboard\collector\servers.json`" -OutputFolder `"C:\MilestoneDashboard\snapshots`" -RetentionDays 7"
-$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs -WorkingDirectory 'C:\MilestoneDashboard\collector'
-$trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 60)
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 50) -StartWhenAvailable
-$cred = Get-Credential -Message 'Service account, e.g. DOMAIN\svc-milestone-ro'
-Register-ScheduledTask -TaskName 'Milestone Dashboard Collector' -Action $action -Trigger $trigger -Settings $settings `
-  -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Limited
-Start-ScheduledTask -TaskName 'Milestone Dashboard Collector'
+1. **Run the dashboard service as the service account**, because the collector runs as the same Windows account as the dashboard and needs read access in Milestone. In `services.msc` → *Milestone Overview Dashboard* → *Log On* → *This account*: `DOMAIN\svc-milestone-ro` and its password, then restart the service. (Or `sc.exe config MilestoneDashboard obj= "DOMAIN\svc-milestone-ro" password= "…"` in an elevated prompt.) The account needs Modify rights on `C:\MilestoneDashboard` (snapshots, `collector\logs`, `collector\state` and the dashboard's `data` folder).
+2. **Switch off the old scheduled task** if you created one: `Disable-ScheduledTask -TaskName 'Milestone Dashboard Collector'` (or disable it in Task Scheduler). If you leave it on, nothing breaks: the dashboard counts from the newest snapshot, so it just won't start an extra run.
+3. Open **Settings** in the dashboard. It shows whether the collector was found, the last run (OK or the error) and the next run. Set the interval and press **Save settings**.
+
+The collector is found automatically in a `collector` folder next to `Dashboard.exe` or one level up (e.g. `C:\MilestoneDashboard\collector` when the exe is in `C:\MilestoneDashboard\app-win-x64`). Settings → *Script* and *Server list* show the paths it uses. To change them, or other collector options, edit `appsettings.json`:
+
+```json
+"Collector": {
+  "ScriptPath": "",
+  "ConfigPath": "",
+  "PowerShellPath": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  "ExtraArguments": "-RetentionDays 7",
+  "TimeoutMinutes": 30
+}
 ```
 
-Check it in Task Scheduler: "Last Run Result" `0x0` = all servers read; `0x1` = at least one management server failed (see the log).
+Add `-IncludeHardwareDetails` to `ExtraArguments` for MAC/firmware (slower).
+
+How often? The dashboard is not a live alarm system; 5 minutes is a good default. On a large installation (6–8 management servers, 13,000 cameras) look at how long one run takes (Settings → Last run) and keep the interval comfortably above it. Each new snapshot costs the dashboard one file read, however long the history is. Only at start-up does it read all snapshot files in the folder, which `-RetentionDays` keeps in check.
 
 ### Troubleshooting the collector
 
 - **"The term 'Connect-ManagementServer' is not recognized" / module not found:** the module isn't in `C:\Program Files\WindowsPowerShell\Modules`, or the files are still blocked (`Unblock-File`, step 1). It must run in Windows PowerShell 5.1 (`powershell.exe`), not PowerShell 7.
 - **Login fails for one server:** check that the service account is in a Milestone role on that server, and that the address in `servers.json` works in Management Client from this machine.
 - **All cameras offline:** the live status comes from the Event Server; check the log for "could not read live status (Get-ItemState)" and that the collector machine can reach the Event Server.
-- **Dashboard doesn't change:** check `SnapshotFolder` in `appsettings.json`, that new `snapshot-*.json.gz` files are appearing, and click ⟳ Oppdater.
-- **Run takes too long:** drop `-IncludeHardwareDetails`, and make the task interval longer than the run time.
+- **Dashboard doesn't change:** open Settings and check *Last run*. If it failed, the message and `collector\logs` say why (usually the service account's Milestone rights). Also check `SnapshotFolder` in `appsettings.json` and that new `snapshot-*.json.gz` files are appearing.
+- **Run takes too long:** drop `-IncludeHardwareDetails`, and make the interval under Settings longer than the run time.
 
 ## 11. Rebuilding from source (optional)
 

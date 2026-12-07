@@ -41,8 +41,8 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     o.SlidingExpiration = true;
     o.LoginPath = "/login.html";
     o.Events.OnRedirectToLogin = ctx => ctx.Request.Path.StartsWithSegments("/api")
-        ? JsonStatus(ctx.HttpContext, 401, "Ikke innlogget") : Redirect(ctx);
-    o.Events.OnRedirectToAccessDenied = ctx => JsonStatus(ctx.HttpContext, 403, "Du har ikke tilgang (krever Admin)");
+        ? JsonStatus(ctx.HttpContext, 401, "Not logged in") : Redirect(ctx);
+    o.Events.OnRedirectToAccessDenied = ctx => JsonStatus(ctx.HttpContext, 403, "No access (requires Admin)");
     // A deleted user, a changed role or a reset password ends existing logins at the next request.
     o.Events.OnValidatePrincipal = async ctx =>
     {
@@ -70,25 +70,17 @@ var users = app.Services.GetRequiredService<UserStore>();
 var folder = app.Configuration["SnapshotFolder"] ?? "demo-data";
 if (!Path.IsPathRooted(folder)) folder = Path.Combine(AppContext.BaseDirectory, folder);
 
-Inventory? cached = null;
-string cacheKey = "";
-var cacheGate = new object();
-Inventory Inv()
-{
-    var files = FileSnapshotSource.Files(folder).OrderBy(f => f).ToList();
-    var key = string.Join('|', files.Select(f => $"{f}:{File.GetLastWriteTimeUtc(f).Ticks}")) + $"#{store.Version}";
-    lock (cacheGate)
-    {
-        if (cached is null || key != cacheKey)
-        {
-            var removed = store.RemovedServers();
-            var snaps = files.Select(FileSnapshotSource.Load).Select(s => Inventory.Without(s, removed)).OrderBy(s => s.TakenAt).ToList();
-            cached = Inventory.Build(snaps);
-            cacheKey = key;
-        }
-        return cached;
-    }
-}
+var feed = new SnapshotFeed(folder, store, app.Configuration.GetValue("HistoryDays", 0), app.Logger);
+Inventory Inv() => feed.Get();
+_ = Task.Run(() => { try { feed.Get(); } catch (Exception e) { app.Logger.LogWarning("Reading snapshots failed: {Error}", e.Message); } }); // warm up while the server starts
+
+// Defaults for how often data is collected and screens refresh; changed later in the dashboard under Settings.
+var defaultSettings = new RefreshSettings(app.Configuration.GetValue("CollectEveryMinutes", 5), app.Configuration.GetValue("RefreshSeconds", 30)).Clamped();
+RefreshSettings Settings() => store.Settings(defaultSettings);
+
+// The dashboard runs the read-only collector script itself on the interval set under Settings (no scheduled task needed).
+var collector = new CollectorRunner(app.Configuration, folder, Settings, () => Inv().Latest.TakenAt, app.Logger);
+_ = collector.Loop(app.Lifetime.ApplicationStopping);
 
 // Every endpoint that records a user requires a login, so there is always a dashboard user here (never the OS account).
 static string CurrentUser(HttpContext ctx) => ctx.User.Identity is { IsAuthenticated: true, Name: { } name }
@@ -105,13 +97,13 @@ static IResult Csv(string fileName, string header, IEnumerable<IEnumerable<objec
         double d => d.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture),
         _ => v.ToString()!.IndexOfAny([';', '"', '\n']) >= 0 ? $"\"{v.ToString()!.Replace("\"", "\"\"")}\"" : v.ToString()!,
     };
-    // Semicolons and a BOM so Excel with Norwegian settings opens it in columns.
+    // Semicolons and a BOM so Excel with Norwegian/European settings opens it in columns.
     var csv = header + "\r\n" + string.Join("\r\n", rows.Select(r => string.Join(';', r.Select(Cell))));
     return Results.File(Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(csv)).ToArray(), "text/csv", fileName);
 }
 
 // ---------- login gate
-// Without users, everything leads to Førstegangsoppsett. Without a login, only the login page (and setup) with its own
+// Without users, everything leads to first-time setup. Without a login, only the login page (and setup) with its own
 // files can be reached. Mutating API calls must be JSON, which a cross-site form can't send (with the SameSite=Strict cookie, our CSRF protection).
 string[] publicFiles = ["/login.html", "/setup.html", "/auth.js", "/app.css", "/favicon.ico", "/favicon.svg"];
 app.UseAuthentication();
@@ -122,25 +114,71 @@ app.Use(async (ctx, next) =>
     if (isApi && !HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method)
         && ctx.Request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) != true)
     {
-        await JsonStatus(ctx, 415, "Forespørselen må sendes som application/json");
+        await JsonStatus(ctx, 415, "The request must be sent as application/json");
         return;
     }
     if (!users.Any())
     {
         if (path.StartsWithSegments("/api/setup") || (publicFiles.Contains(path.Value) && path != "/login.html")) { await next(); return; }
-        if (isApi) await JsonStatus(ctx, 401, "Førstegangsoppsett er ikke fullført");
+        if (isApi) await JsonStatus(ctx, 401, "First-time setup is not complete");
         else ctx.Response.Redirect("/setup.html");
         return;
     }
     var loggedIn = ctx.User.Identity?.IsAuthenticated == true;
     if (path == "/setup.html" || (loggedIn && path == "/login.html")) { ctx.Response.Redirect(loggedIn ? "/" : "/login.html"); return; }
     if (loggedIn || publicFiles.Contains(path.Value) || path.StartsWithSegments("/api/login") || path.StartsWithSegments("/api/setup")) { await next(); return; }
-    if (isApi) await JsonStatus(ctx, 401, "Ikke innlogget");
+    if (isApi) await JsonStatus(ctx, 401, "Not logged in");
     else ctx.Response.Redirect("/login.html");
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseAuthorization();
+// API answers must never come from the browser's cache, or a refresh would show old data.
+app.Use((ctx, next) =>
+{
+    if (ctx.Request.Path.StartsWithSegments("/api")) ctx.Response.Headers.CacheControl = "no-store";
+    return next();
+});
+
+// ---------- refresh, collection and settings
+object CollectorStatus() => new
+{
+    Running = collector.Current, collector.Last, collector.NextRun,
+    Available = collector.NotAvailableReason is null, Reason = collector.NotAvailableReason,
+    collector.ScriptPath, collector.ConfigPath,
+};
+
+app.MapGet("/api/status", () =>
+{
+    var inv = Inv();
+    var set = Settings();
+    return Results.Ok(new
+    {
+        inv.Latest.TakenAt, inv.SnapshotCount, inv.FirstTakenAt, inv.AlertCount,
+        set.ScreenRefreshSeconds, set.CollectEveryMinutes,
+        Collecting = collector.Current is not null, CanCollect = collector.NotAvailableReason is null,
+        Demo = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "demo-data",
+    });
+});
+
+app.MapPost("/api/collect", (HttpContext ctx) => collector.TryStart(CurrentUser(ctx)) is { } why
+    ? Results.Json(new { Error = why }, statusCode: 409) : Results.Accepted())
+    .RequireAuthorization(Roles.Admin);
+
+app.MapGet("/api/settings", () => Results.Ok(new
+{
+    Settings = Settings(), Collector = CollectorStatus(),
+    Limits = new { RefreshSettings.MinCollectMinutes, RefreshSettings.MaxCollectMinutes, RefreshSettings.MinScreenSeconds, RefreshSettings.MaxScreenSeconds },
+}));
+
+app.MapPut("/api/settings", (RefreshSettings s, HttpContext ctx) =>
+{
+    var saved = store.SaveSettings(s);
+    app.Logger.LogInformation("{User} set collection to every {Minutes} min and screen refresh to {Seconds} s",
+        CurrentUser(ctx), saved.CollectEveryMinutes, saved.ScreenRefreshSeconds);
+    return Results.Ok(saved);
+}).RequireAuthorization(Roles.Admin);
+
 
 // ---------- login, setup, users
 async Task SignIn(HttpContext ctx, AppUser u) =>
@@ -150,12 +188,12 @@ async Task SignIn(HttpContext ctx, AppUser u) =>
 
 app.MapPost("/api/setup", async (SetupRequest req, HttpContext ctx) =>
 {
-    if (users.Any()) return Results.Conflict(new { Error = "Førstegangsoppsett er allerede fullført" });
-    if (req.Password != req.Confirm) return Results.BadRequest(new { Error = "Passordene er ikke like" });
+    if (users.Any()) return Results.Conflict(new { Error = "First-time setup is already complete" });
+    if (req.Password != req.Confirm) return Results.BadRequest(new { Error = "The passwords do not match" });
     if (UserStore.Validate(req.Username, req.Password) is { } error) return Results.BadRequest(new { Error = error });
     var u = users.CreateFirstAdmin(req.Username!, req.Password!);
-    if (u is null) return Results.Conflict(new { Error = "Førstegangsoppsett er allerede fullført" });
-    app.Logger.LogInformation("First admin {User} created in Førstegangsoppsett", u.Username);
+    if (u is null) return Results.Conflict(new { Error = "First-time setup is already complete" });
+    app.Logger.LogInformation("First admin {User} created in first-time setup", u.Username);
     await SignIn(ctx, u);
     return Results.Ok(new { u.Username, u.Role });
 }).AllowAnonymous();
@@ -166,7 +204,7 @@ app.MapPost("/api/login", async (LoginRequest req, HttpContext ctx) =>
     if (u is null)
     {
         app.Logger.LogWarning("Failed login for {User}", req.Username);
-        return Results.Json(new { Error = "Feil brukernavn eller passord" }, statusCode: 401);
+        return Results.Json(new { Error = "Wrong user name or password" }, statusCode: 401);
     }
     await SignIn(ctx, u);
     return Results.Ok(new { u.Username, u.Role });
@@ -185,7 +223,7 @@ adminOnly.MapGet("", () => users.All().OrderBy(u => u.Username, StringComparer.O
 
 adminOnly.MapPost("", (NewUser req, HttpContext ctx) =>
 {
-    if (users.Find(req.Username) is not null) return Results.Conflict(new { Error = "Brukernavnet finnes allerede" });
+    if (users.Find(req.Username) is not null) return Results.Conflict(new { Error = "The user name already exists" });
     var (u, error) = users.Create(req.Username, req.Password, req.Role, CurrentUser(ctx));
     if (u is null) return Results.BadRequest(new { Error = error });
     app.Logger.LogInformation("{Admin} created user {User} ({Role})", CurrentUser(ctx), u.Username, u.Role);
@@ -195,8 +233,8 @@ adminOnly.MapPost("", (NewUser req, HttpContext ctx) =>
 adminOnly.MapDelete("/{name}", (string name, HttpContext ctx) => users.Delete(name, CurrentUser(ctx)) switch
 {
     DeleteUserResult.Deleted => Results.NoContent(),
-    DeleteUserResult.Self => Results.BadRequest(new { Error = "Du kan ikke slette deg selv" }),
-    DeleteUserResult.LastAdmin => Results.BadRequest(new { Error = "Kan ikke slette den siste administratoren" }),
+    DeleteUserResult.Self => Results.BadRequest(new { Error = "You cannot delete yourself" }),
+    DeleteUserResult.LastAdmin => Results.BadRequest(new { Error = "Cannot delete the last administrator" }),
     _ => Results.NotFound(),
 });
 
@@ -222,7 +260,7 @@ app.MapGet("/api/dashboard", () =>
             Unstable = inv.Cameras.Count(c => c.Status == "unstable"), Offline = inv.Cameras.Count(c => c.Status == "offline"),
         },
         Resources = new { Cpu = Avg(s => s.Cpu), Ram = Avg(s => s.Ram), Disk = Avg(s => s.Disk) },
-        AlertCount = inv.Alerts.Count,
+        AlertCount = inv.AlertCount,
         CriticalCount = inv.Alerts.Count(a => a.Severity == "critical"),
         Alerts = inv.Alerts.Take(8),
         Changes = inv.Changes.Take(8),
@@ -264,10 +302,10 @@ app.MapGet("/api/servers", (string? kind, string? status, string? q, string? mgm
 
 app.MapGet("/api/servers.csv", (string? kind, string? status, string? q, string? mgmt) =>
     (kind ?? "recording") == "management"
-        ? Csv("management-servere.csv", "Navn;Status;Milestone-versjon;Oppetid (dager);CPU %;RAM %;Disk %;Hostname;IP;Windows-versjon;Recording-servere;Kameraer",
+        ? Csv("management-servers.csv", "Name;Status;Milestone version;Uptime (days);CPU %;RAM %;Disk %;Hostname;IP;Windows version;Recording servers;Cameras",
             FilterServers(kind, status, q, mgmt).Select(s => new object?[] { s.Name, s.Health, s.Version, s.UptimeSeconds is { } u ? Math.Round(u / 86400, 1) : null,
                 s.Cpu, s.Ram, s.Disk, s.HostName, s.IpAddress, s.WindowsVersion, s.RecordingServers, s.Cameras }))
-        : Csv("recording-servere.csv", "Navn;Management-server;Status;Milestone-versjon;Devicepack;Legacypack;Oppetid (dager);CPU %;RAM %;Disk %;Hostname;IP;Windows-versjon;Kameraer;Online;Ustabile;Offline",
+        : Csv("recording-servers.csv", "Name;Management server;Status;Milestone version;Device pack;Legacy pack;Uptime (days);CPU %;RAM %;Disk %;Hostname;IP;Windows version;Cameras;Online;Unstable;Offline",
             FilterServers(kind, status, q, mgmt).Select(s => new object?[] { s.Name, s.ManagementServerName, s.Health, s.Version, s.DevicePack, s.LegacyPack,
                 s.UptimeSeconds is { } u ? Math.Round(u / 86400, 1) : null, s.Cpu, s.Ram, s.Disk, s.HostName, s.IpAddress, s.WindowsVersion,
                 s.Cameras, s.CamerasOnline, s.CamerasUnstable, s.CamerasOffline })));
@@ -310,8 +348,8 @@ app.MapPost("/api/servers/{id}/restore", (string id) => { store.SetRemoved(id, f
 
 app.MapPost("/api/servers", (NewServer req, HttpContext ctx) =>
 {
-    if (string.IsNullOrWhiteSpace(req.Address)) return Results.BadRequest("Serveradresse mangler");
-    if (req.AuthType != "windows-current" && string.IsNullOrWhiteSpace(req.Username)) return Results.BadRequest("Brukernavn mangler");
+    if (string.IsNullOrWhiteSpace(req.Address)) return Results.BadRequest("Server address is missing");
+    if (req.AuthType != "windows-current" && string.IsNullOrWhiteSpace(req.Username)) return Results.BadRequest("User name is missing");
     var c = store.AddConnection(req.Address, req.AuthType ?? "windows-current", req.AuthType == "windows-current" ? null : req.Username,
         req.AuthType == "windows-current" ? null : req.Password, req.SecureCommunication, req.RememberPassword, req.AutoLogin, CurrentUser(ctx));
     return Results.Ok(new { c.Id, c.Address, c.AuthType, c.AddedBy, UsernameStored = c.UsernameProtected is not null, PasswordStored = c.PasswordProtected is not null });
@@ -341,7 +379,7 @@ app.MapGet("/api/cameras", (string? status, string? mgmt, string? rec, string? q
 });
 
 app.MapGet("/api/cameras.csv", (string? status, string? mgmt, string? rec, string? q) =>
-    Csv("kameraer.csv", "Navn;Status;Modell;IP;MAC;Firmware;Oppløsning;Recording-server;Management-server;Sist sett online",
+    Csv("cameras.csv", "Name;Status;Model;IP;MAC;Firmware;Resolution;Recording server;Management server;Last seen online",
         FilterCameras(status, mgmt, rec, q).Select(c => new object?[] { c.Name, c.Status, c.Model, c.IpAddress, c.MacAddress, c.Firmware,
             c.Resolution, c.RecordingServerName, c.ManagementServerName, c.LastSeenOnline })));
 
@@ -376,13 +414,13 @@ app.MapGet("/api/changes", (string? type, string? kind, string? mgmt, string? q,
 });
 
 app.MapGet("/api/changes.csv", (string? type, string? kind, string? mgmt, string? q) =>
-    Csv("endringer.csv", "Tidspunkt;Type;Enhet;Navn;Recording-server;Management-server;Detalj",
+    Csv("changes.csv", "Time;Type;Unit;Name;Recording server;Management server;Detail",
         FilterChanges(type, kind, mgmt, q).Select(c => new object?[] { c.DetectedAt, c.Type, c.Kind, c.Name, c.RecordingServerName,
             c.ManagementServerName, c.DetailName ?? c.Detail })));
 
 app.MapGet("/api/alerts", (string? severity) => Inv().Alerts.Where(a => string.IsNullOrEmpty(severity) || a.Severity == severity));
 
-// ---------- last 24 hours (døgnrapport)
+// ---------- last 24 hours (daily report)
 DayReport Last24h()
 {
     var inv = Inv();
@@ -400,29 +438,29 @@ app.MapGet("/api/last24h", () => Results.Ok(Last24h()));
 
 var typeNames = new Dictionary<ChangeType, string>
 {
-    [ChangeType.Added] = "Lagt til", [ChangeType.Removed] = "Fjernet", [ChangeType.WentOffline] = "Gikk offline", [ChangeType.BackOnline] = "Tilbake online",
-    [ChangeType.PossibleReplacement] = "Mulig byttet ut", [ChangeType.Moved] = "Flyttet", [ChangeType.FirmwareChanged] = "Ny firmware",
+    [ChangeType.Added] = "Added", [ChangeType.Removed] = "Removed", [ChangeType.WentOffline] = "Went offline", [ChangeType.BackOnline] = "Back online",
+    [ChangeType.PossibleReplacement] = "Possibly replaced", [ChangeType.Moved] = "Moved", [ChangeType.FirmwareChanged] = "New firmware",
 };
-var kindNames = new Dictionary<ItemKind, string> { [ItemKind.Camera] = "Kamera", [ItemKind.RecordingServer] = "Recording-server", [ItemKind.ManagementServer] = "Management-server" };
-var severityNames = new Dictionary<string, string> { ["critical"] = "Kritisk", ["warning"] = "Advarsel" };
+var kindNames = new Dictionary<ItemKind, string> { [ItemKind.Camera] = "Camera", [ItemKind.RecordingServer] = "Recording server", [ItemKind.ManagementServer] = "Management server" };
+var severityNames = new Dictionary<string, string> { ["critical"] = "Critical", ["warning"] = "Warning" };
 
-// One table with a "Seksjon" column so Excel opens it as is: summary per management server, then the changes, then the active alerts.
+// One table with a "Section" column so Excel opens it as is: summary per management server, then the changes, then the active alerts.
 app.MapGet("/api/last24h.csv", () =>
 {
     var r = Last24h();
     var types = Enum.GetValues<ChangeType>();
     var blanks = new object?[types.Length + 2];
     object?[] Summary(string name, Dictionary<ChangeType, int> counts, int total, int alerts) =>
-        [ "Oppsummering", r.To, name, null, null, null, null, null, null, .. types.Select(t => (object?)counts[t]), total, alerts ];
+        [ "Summary", r.To, name, null, null, null, null, null, null, .. types.Select(t => (object?)counts[t]), total, alerts ];
     var rows = new List<object?[]>();
     rows.AddRange(r.Servers.Select(s => Summary(s.Name, s.Changes, s.TotalChanges, s.ActiveAlerts)));
-    rows.Add(Summary("Alle management-servere", r.ByType, r.Changes.Count, r.Alerts.Count));
-    rows.AddRange(r.Changes.Select(c => (object?[])[ "Endring", c.DetectedAt, c.ManagementServerName, c.RecordingServerName, kindNames[c.Kind], c.Name,
-        typeNames[c.Type], c.Type == ChangeType.PossibleReplacement ? $"Kan ha erstattet {c.ReplacedId}" : c.DetailName ?? c.Detail, null, .. blanks ]));
-    rows.AddRange(r.Alerts.Select(a => (object?[])[ "Varsel", a.Since, a.ManagementServerName, a.Kind == ItemKind.RecordingServer ? a.Name : null,
+    rows.Add(Summary("All management servers", r.ByType, r.Changes.Count, r.Alerts.Count));
+    rows.AddRange(r.Changes.Select(c => (object?[])[ "Change", c.DetectedAt, c.ManagementServerName, c.RecordingServerName, kindNames[c.Kind], c.Name,
+        typeNames[c.Type], c.Type == ChangeType.PossibleReplacement ? $"May have replaced {c.ReplacedId}" : c.DetailName ?? c.Detail, null, .. blanks ]));
+    rows.AddRange(r.Alerts.Select(a => (object?[])[ "Alert", a.Since, a.ManagementServerName, a.Kind == ItemKind.RecordingServer ? a.Name : null,
         kindNames[a.Kind], a.Name, null, a.Message, severityNames.GetValueOrDefault(a.Severity, a.Severity), .. blanks ]));
-    return Csv($"dognrapport-{r.To:yyyy-MM-dd}.csv",
-        "Seksjon;Tidspunkt;Management-server;Recording-server;Enhet;Navn;Type;Detalj;Alvorlighet;" + string.Join(';', types.Select(t => typeNames[t])) + ";Endringer totalt;Aktive varsler",
+    return Csv($"daily-report-{r.To:yyyy-MM-dd}.csv",
+        "Section;Time;Management server;Recording server;Unit;Name;Type;Detail;Severity;" + string.Join(';', types.Select(t => typeNames[t])) + ";Total changes;Active alerts",
         rows);
 });
 
@@ -432,11 +470,11 @@ app.MapGet("/api/comments", (string? target) =>
 
 app.MapPost("/api/comments", (NewComment req, HttpContext ctx) =>
     string.IsNullOrWhiteSpace(req.Target) || string.IsNullOrWhiteSpace(req.Text)
-        ? Results.BadRequest("Tom kommentar")
+        ? Results.BadRequest("Comment is empty")
         : Results.Ok(store.AddComment(req.Target, req.Text.Trim(), CurrentUser(ctx))));
 
 app.MapPut("/api/comments/{id}", (string id, NewComment req, HttpContext ctx) =>
-    string.IsNullOrWhiteSpace(req.Text) ? Results.BadRequest("Tom kommentar")
+    string.IsNullOrWhiteSpace(req.Text) ? Results.BadRequest("Comment is empty")
         : store.EditComment(id, req.Text.Trim(), CurrentUser(ctx)) is { } c ? Results.Ok(c) : Results.NotFound());
 
 app.MapDelete("/api/comments/{id}", (string id) => store.DeleteComment(id) ? Results.NoContent() : Results.NotFound());

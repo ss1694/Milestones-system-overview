@@ -1,28 +1,33 @@
 <!doctype html>
-<html lang="nb">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Milestone Oversikt</title>
+<title>Milestone Overview</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+<script>/* set the theme before first paint, so light mode doesn't flash dark */
+  (() => { const p = localStorage.getItem('theme') || 'dark';
+    document.documentElement.dataset.theme = p === 'light' || (p === 'system' && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'; })();</script>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <aside>
-  <a class="brand" href="#/"><b>MILESTONE</b><span>// MILJØOVERSIKT</span></a>
+  <a class="brand" href="#/"><b>MILESTONE</b><span>// ENVIRONMENT OVERVIEW</span></a>
   <nav>
     <a href="#/" data-nav=""><i>▣</i>Dashboard</a>
-    <a href="#/servers" data-nav="servers server"><i>▤</i>Servere</a>
-    <a href="#/cameras" data-nav="cameras camera"><i>◉</i>Kameraer</a>
-    <a href="#/last24h" data-nav="last24h"><i>◷</i>Siste 24 timer</a>
-    <a href="#/changes" data-nav="changes"><i>≋</i>Endringer</a>
-    <a href="#/alerts" data-nav="alerts"><i>⚠</i>Varsler <em id="alert-badge"></em></a>
-    <a href="#/users" data-nav="users" id="nav-users" hidden><i>☰</i>Brukere</a>
+    <a href="#/servers" data-nav="servers server"><i>▤</i>Servers</a>
+    <a href="#/cameras" data-nav="cameras camera"><i>◉</i>Cameras</a>
+    <a href="#/last24h" data-nav="last24h"><i>◷</i>Last 24 hours</a>
+    <a href="#/changes" data-nav="changes"><i>≋</i>Changes</a>
+    <a href="#/alerts" data-nav="alerts"><i>⚠</i>Alerts <em id="alert-badge"></em></a>
+    <a href="#/users" data-nav="users" id="nav-users" hidden><i>☰</i>Users</a>
+    <a href="#/settings" data-nav="settings"><i>⚙</i>Settings</a>
   </nav>
   <div class="foot">
     <div class="user" id="user-info"></div>
-    <div id="snapshot-info">Laster…</div><div class="demo">DEMODATA</div></div>
+    <div id="snapshot-info">Loading…</div><div class="demo" id="demo-badge" hidden>DEMO DATA</div>
+    <button class="btn small ghost" id="theme-toggle" type="button">☀ Light mode</button></div>
 </aside>
 <main id="view"></main>
 
@@ -30,7 +35,7 @@
   <form method="dialog" id="connect-form" autocomplete="off">
     <div class="dlg-title">Connect to server</div>
     <div class="dlg-body">
-      <label>Computer:<input name="address" placeholder="mgmt07.domene.local" required></label>
+      <label>Computer:<input name="address" placeholder="mgmt07.domain.local" required></label>
       <label>Authentication:
         <select name="authType">
           <option value="windows-current">Windows authentication (current user)</option>
@@ -45,7 +50,7 @@
         <label><input type="checkbox" name="rememberPassword"> Remember password</label>
         <label><input type="checkbox" name="autoLogin"> Auto-login</label>
       </div>
-      <p class="note">Brukernavn og passord lagres kryptert på denne serveren og vises aldri igjen. Bruk en bruker med kun lesetilgang.</p>
+      <p class="note">User name and password are stored encrypted on this server and are never shown again. Use an account with read-only access.</p>
       <p class="error" id="connect-error"></p>
     </div>
     <div class="dlg-actions">

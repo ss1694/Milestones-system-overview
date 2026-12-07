@@ -55,9 +55,9 @@ public partial class UserStore(string folder)
     public static string? Validate(string? username, string? password)
     {
         if (string.IsNullOrWhiteSpace(username) || !UsernamePattern().IsMatch(username.Trim()))
-            return "Brukernavnet må være 2–64 tegn: bokstaver, tall, punktum, bindestrek, understrek eller @";
+            return "The user name must be 2–64 characters: letters, digits, dot, hyphen, underscore or @";
         if (string.IsNullOrEmpty(password) || password.Length < MinPasswordLength)
-            return $"Passordet må være minst {MinPasswordLength} tegn";
+            return $"The password must be at least {MinPasswordLength} characters";
         return null;
     }
 
@@ -125,7 +125,7 @@ public partial class UserStore(string folder)
 
     public string? SetPassword(string username, string? password)
     {
-        if (string.IsNullOrEmpty(password) || password.Length < MinPasswordLength) return $"Passordet må være minst {MinPasswordLength} tegn";
+        if (string.IsNullOrEmpty(password) || password.Length < MinPasswordLength) return $"The password must be at least {MinPasswordLength} characters";
         lock (gate)
         {
             var all = Read();

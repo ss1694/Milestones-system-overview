@@ -162,10 +162,12 @@ function Add-JsonValue([System.Text.StringBuilder] $Sb, $Value) {
     [void]$Sb.Append('"')
 }
 
-# ---------- which servers
+# ---------- which servers (Bjørn-Ove's fix: read the JSON into a variable first, so Windows PowerShell 5.1
+# enumerates the array of servers instead of treating the whole array as one entry)
 $servers = New-Object System.Collections.Generic.List[object]
 if ($ConfigPath) {
-    foreach ($entry in @(Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json)) {
+    $config = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($entry in @($config)) {
         $addr = [string](Get-Prop $entry 'address')
         if ([string]::IsNullOrWhiteSpace($addr)) { continue }
         $servers.Add([pscustomobject]@{ Address = $addr.Trim(); Name = [string](Get-Prop $entry 'name') })
